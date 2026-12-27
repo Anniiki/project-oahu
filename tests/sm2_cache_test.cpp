@@ -282,10 +282,10 @@ int main() try {
     const auto parallel = run();
     CHECK(parallel && parallel.timing.calls == single.timing.calls);
     CHECK(bytes_of(packed()) == expected);
-    CHECK(bytes_of(job.cache / "rapport.json") ==
-          bytes_of(root / "single" / "rapport.json"));
-    CHECK(bytes_of(job.cache / "rapport.txt") ==
-          bytes_of(root / "single" / "rapport.txt"));
+    CHECK(bytes_of(job.cache / "report.json") ==
+          bytes_of(root / "single" / "report.json"));
+    CHECK(bytes_of(job.cache / "report.txt") ==
+          bytes_of(root / "single" / "report.txt"));
     namespace core = tdur::render::d3d12core;
     job.cache = root / "resume";
     CHECK(fs::create_directory(job.cache));
