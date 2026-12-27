@@ -12,9 +12,10 @@ constexpr int kSpins = 2000;
 constexpr DWORD kCheckMs = 50; // a lost thread is noticed at this pace
 } // namespace
 
-CallQueue::CallQueue(std::size_t bytes, void* context)
+CallQueue::CallQueue(std::size_t bytes, void* context, bool measure_waits)
     : capacity_(bytes), context_(context),
       memory_(std::make_unique_for_overwrite<std::byte[]>(bytes + kAlign)) {
+    measure_waits_ = measure_waits;
     const auto start = reinterpret_cast<std::uintptr_t>(memory_.get());
     ring_ = memory_.get() + (aligned(start) - start);
     work_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -62,8 +63,23 @@ bool CallQueue::alive() const {
 }
 
 template <class Done> void CallQueue::wait_until(const Done& done) {
+    LARGE_INTEGER start{};
+    if (measure_waits_) {
+        if (done())
+            return;
+        ++waits_.pending;
+        QueryPerformanceCounter(&start);
+    }
+    const auto finish = [&] {
+        if (measure_waits_) {
+            LARGE_INTEGER end{};
+            QueryPerformanceCounter(&end);
+            waits_.ticks += end.QuadPart - start.QuadPart;
+        }
+    };
     for (int i = 0; i < kSpins; ++i) {
         if (done()) {
+            finish();
             return;
         }
         _mm_pause();
@@ -73,12 +89,15 @@ template <class Done> void CallQueue::wait_until(const Done& done) {
         if (done()) {
             break;
         }
+        if (measure_waits_)
+            ++waits_.events;
         if (WaitForSingleObject(progress_, kCheckMs) == WAIT_TIMEOUT &&
             !alive()) {
             break; // the process is ending: nothing runs any more
         }
     }
     producer_sleeps_.store(false, std::memory_order_seq_cst);
+    finish();
 }
 
 std::byte* CallQueue::reserve(std::size_t size) {

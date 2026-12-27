@@ -102,8 +102,38 @@ struct DeviceKey {
     std::uint16_t vendor{};
     std::uint16_t product{};
     std::uint8_t rank{};
+    // XInput uses a slot, never a made-up USB identity. A pad-shaped
+    // wheel is admitted only by a separate player decision.
+    enum class Bus : std::uint8_t { direct, xbox_wheel, xbox_manual };
+    Bus bus{};
     bool operator==(const DeviceKey&) const = default;
 };
+
+// PC wheel bases only. No pedals, adapters or vendor-wide matching.
+[[nodiscard]] constexpr bool known_base(std::uint32_t product) noexcept {
+    switch (product) {
+    case 0xC299046D: // Logitech G25
+    case 0xC29B046D: // G27
+    case 0xC24F046D: // G29
+    case 0xC262046D: // G920
+    case 0xC266046D: // G923
+    case 0xC26E046D:
+    case 0xC268046D: // G Pro
+    case 0xC272046D:
+    case 0x0005346E: // MOZA R3
+    case 0x0004346E: // R5
+    case 0x0002346E: // R9
+    case 0x0006346E: // R12
+    case 0x0000346E: // R16 or R21
+    case 0x00200EB7: // Fanatec CSL DD or ClubSport DD
+    case 0x00040EB7: // ClubSport V2.5 or compatibility
+    case 0x00060EB7: // Podium DD1
+    case 0x00070EB7: // DD2
+        return true;
+    default:
+        return false;
+    }
+}
 
 struct WheelSetup {
     std::vector<DeviceKey> devices;

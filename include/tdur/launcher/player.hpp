@@ -63,11 +63,12 @@ struct PlayerReport {
     std::string message; // written by the player, in French
     std::vector<std::string> capabilities;
     std::string session; // play: name of the session folder
-    // uninstall: whether the progress made with Projet Oʻahu stays.
+    // uninstall: whether the progress made with Project Oʻahu stays.
     std::optional<bool> progress_kept;
     // play, from a player declaring launch-changes: the options the mod
     // really applied during the session (details.applied).
     std::optional<std::vector<std::string>> applied;
+    std::string renderer;
 };
 
 // A session that ended normally: result ok with the code played, or, in

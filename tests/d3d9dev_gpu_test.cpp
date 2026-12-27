@@ -263,9 +263,10 @@ bool fill_texture(IDirect3DTexture9* t, UINT level, UINT rows, F&& fill,
 using Image = std::vector<std::uint32_t>;
 
 bool read_back(IDirect3DDevice9* d, IDirect3DSurface9* target, UINT width,
-               UINT height, Image& out, std::string& why) {
+               UINT height, Image& out, std::string& why,
+               D3DFORMAT format = D3DFMT_X8R8G8B8) {
     ComPtr<IDirect3DSurface9> sys;
-    if (!hr_ok(d->CreateOffscreenPlainSurface(width, height, D3DFMT_X8R8G8B8,
+    if (!hr_ok(d->CreateOffscreenPlainSurface(width, height, format,
                                               D3DPOOL_SYSTEMMEM, &sys, nullptr),
                "CreateOffscreenPlainSurface", why) ||
         !hr_ok(d->GetRenderTargetData(target, sys.Get()), "GetRenderTargetData",
@@ -1013,10 +1014,14 @@ bool render_frame(IDirect3DDevice9* d, bool msaa, Image& out,
 
     // Scissor.
     d->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
-    const RECT scissor{110, 200, 130, 236};
-    d->SetScissorRect(&scissor);
+    // Same pipeline and topology, different dynamic rectangles. The
+    // two halves must still cover the same region as one draw.
     q = quad(104.25F, 200.25F, 144.25F, 236.25F, 0.5F, 0xffffffffU);
-    d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q.data(), sizeof(Vertex));
+    for (const RECT scissor :
+         {RECT{110, 200, 120, 236}, RECT{120, 200, 130, 236}}) {
+        d->SetScissorRect(&scissor);
+        d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q.data(), sizeof(Vertex));
+    }
     d->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
 
     // MSAA target resolved by StretchRect, then sampled.
@@ -1183,7 +1188,9 @@ void semantics(const Image& ours) {
           "clip plane cuts left half and draws right half");
     check(at(ours, 182, 180) == 0x00ff00U, "depth test hides red behind green");
     check(at(ours, 205, 205) == 0xff0000U, "red visible outside green");
-    check(at(ours, 106, 220) == background && at(ours, 120, 220) == 0xffffffU,
+    check(at(ours, 106, 220) == background && at(ours, 119, 220) == 0xffffffU &&
+              at(ours, 120, 220) == 0xffffffU &&
+              at(ours, 130, 220) == background,
           "scissor draws only inside the rectangle");
     check(at(ours, 28, 218) == 0xffffffU, "fan drawn");
     check(at(ours, 76, 218) == 0x8080ffU, "indexed UP draw with minimum index");
@@ -1655,6 +1662,53 @@ struct BlockSight {
     bool made = false;
 };
 
+void check_constants(IDirect3DDevice9* d) {
+    std::array<float, 16> a{}, b{}, got{};
+    a[0] = -0.F;
+    a[1] = std::bit_cast<float>(0x7fc01234U);
+    a[8] = 123.F;
+    b.fill(23.F);
+    const auto same = [&](const auto& expected) {
+        return std::memcmp(expected.data(), got.data(), sizeof(got)) == 0;
+    };
+    check(d->SetVertexShaderConstantF(252, a.data(), 4) == D3D_OK &&
+              d->SetPixelShaderConstantF(220, b.data(), 4) == D3D_OK &&
+              d->SetVertexShaderConstantF(254, b.data(), 1) == D3D_OK,
+          "mixed ranges");
+    std::memcpy(a.data() + 8, b.data(), 16);
+    check(
+        d->GetVertexShaderConstantF(252, got.data(), 4) == D3D_OK && same(a) &&
+            d->GetPixelShaderConstantF(220, got.data(), 4) == D3D_OK && same(b),
+        "overlap, signed zero, NaN and last register");
+    ComPtr<IDirect3DStateBlock9> block;
+    if (FAILED(d->BeginStateBlock()) ||
+        FAILED(d->SetVertexShaderConstantF(252, b.data(), 4)) ||
+        FAILED(d->EndStateBlock(&block)) || !block) {
+        check(false, "record constants");
+        return;
+    }
+    check(SUCCEEDED(d->GetVertexShaderConstantF(252, got.data(), 4)) && same(a),
+          "record leaves state alone");
+    d->SetVertexShaderConstantF(252, b.data(), 4);
+    block->Capture();
+    d->SetVertexShaderConstantF(252, a.data(), 4);
+    block->Apply();
+    check(SUCCEEDED(d->GetVertexShaderConstantF(252, got.data(), 4)) && same(b),
+          "capture and apply boundaries");
+    std::array<float, 1024> all{};
+    check(SUCCEEDED(d->SetVertexShaderConstantF(0, all.data(), 256)) &&
+              SUCCEEDED(d->SetPixelShaderConstantF(0, all.data(), 224)) &&
+              d->SetVertexShaderConstantF(255, b.data(), 2) == D3D_OK &&
+              d->SetPixelShaderConstantF(223, b.data(), 2) == D3D_OK &&
+              d->SetVertexShaderConstantF(0, nullptr, 1) ==
+                  D3DERR_INVALIDCALL &&
+              SUCCEEDED(d->GetVertexShaderConstantF(252, got.data(), 4)) &&
+              same(all) &&
+              SUCCEEDED(d->GetPixelShaderConstantF(220, got.data(), 4)) &&
+              same(all),
+          "large fallback, synchronous null and ignored queued overflow");
+}
+
 BlockSight state_blocks(IDirect3DDevice9* d) {
     BlockSight s;
     ComPtr<IDirect3DTexture9> texture;
@@ -1703,9 +1757,205 @@ BlockSight state_blocks(IDirect3DDevice9* d) {
 
 // --- Bench (measure only, no criterion) --------------------------------------
 
+enum class ProducerMode { off, plain, detail, extra, traffic };
+
+// Synthetic register layout. Only the matrix and tint reach the shaders.
+// Keep data generation out of the measured producer interval.
+struct Traffic {
+    struct Write {
+        UINT first, count;
+        const float* values;
+    };
+    struct Group {
+        std::array<Write, 8> writes{};
+        unsigned used{};
+        void add(UINT first, UINT count, const float* data) {
+            writes.at(used++) = {first, count, data};
+        }
+    };
+    static constexpr int draws = 2500;
+    std::array<Group, draws> groups{};
+    std::array<std::array<float, 16>, draws> matrix{};
+    std::array<std::array<float, 4>, draws> tint{};
+    std::array<float, 128> stable{}, varying[2]{}, partial[2]{};
+
+    Traffic() {
+        varying[0].fill(1);
+        varying[1].fill(2);
+        partial[0][0] = 1;
+        partial[1][0] = 2;
+        for (int i = 0; i < draws; ++i) {
+            auto& g = groups[i];
+            const float x = static_cast<float>(i % 40) * 8;
+            const float y = static_cast<float>((i / 40) % 30) * 8;
+            matrix[i] = {2.F / kWidth,
+                         0,
+                         0,
+                         x * 2 / kWidth - 1,
+                         0,
+                         -2.F / kHeight,
+                         0,
+                         1 - y * 2 / kHeight,
+                         0,
+                         0,
+                         1,
+                         0,
+                         0,
+                         0,
+                         0,
+                         1};
+            g.add(0, 4, matrix[i].data());
+            const float* v = varying[i & 1].data();
+            g.add(4, 1, i < 1117 ? stable.data() : v);
+            g.add(i < 328 ? 5 : 8, 1, stable.data());
+            g.add(16, i < 314 ? 3 : 4, v);
+            if (i < 1282)
+                g.add(24, 1, v);
+            if (i < 1138)
+                g.add(32, 4, i < 322 ? partial[i & 1].data() : v);
+            if (i < 113)
+                g.add(64, i < 10 ? 8 : 32, v);
+            if (i < 998) {
+                tint[i] = {static_cast<float>(i % 7) / 6, 1, 1, 1};
+                // Pixel registers use indices >= 256 in this fixture.
+                if (i < 401)
+                    g.add(256, i < 364 ? 2 : 1, i < 364 ? v : tint[i].data());
+                else if (i < 780 || i >= 889)
+                    g.add(264, i < 529 ? 3 : 2, stable.data());
+                // Two adjacent pixel writes before the same draw.
+                if (i >= 671 && i < 780)
+                    g.add(266, 2, stable.data());
+            }
+        }
+    }
+};
+
+struct ProducerTrial {
+    enum Family {
+        changing,
+        repeated,
+        bindings,
+        constants,
+        draws,
+        lock,
+        query,
+        present,
+        count
+    };
+    struct Sample {
+        std::uint64_t gross{}, empty{}, hits{}, calls{};
+    };
+    std::array<Sample, count> groups{};
+    std::uint32_t seed = 78331;
+    bool valid = true;
+    bool detail = false;
+    bool selected = false;
+    std::uint64_t cycles{}, cpu{}, stamp{}, start_cpu{};
+    LARGE_INTEGER start{};
+    std::int64_t elapsed{};
+    dev::ProducerStats previous{}, totals{};
+
+    std::uint64_t clock() {
+        ULONG64 value{};
+        if (!QueryThreadCycleTime(GetCurrentThread(), &value))
+            valid = false;
+        return value;
+    }
+
+    std::uint64_t occupied() {
+        FILETIME birth{}, exit{}, kernel{}, user{};
+        if (!GetThreadTimes(GetCurrentThread(), &birth, &exit, &kernel, &user))
+            valid = false;
+        return std::bit_cast<std::uint64_t>(kernel) +
+               std::bit_cast<std::uint64_t>(user);
+    }
+
+    void begin(IDirect3DDevice9* d, ProducerMode mode) {
+        detail = mode != ProducerMode::plain;
+        if (!dev::producer_stats(d, previous))
+            valid = false;
+        start_cpu = occupied();
+        QueryPerformanceCounter(&start);
+        stamp = clock();
+    }
+
+    void finish(IDirect3DDevice9* d) {
+        cycles += clock() - stamp;
+        LARGE_INTEGER end{};
+        QueryPerformanceCounter(&end);
+        cpu += occupied() - start_cpu;
+        elapsed += end.QuadPart - start.QuadPart;
+        dev::ProducerStats now;
+        if (!dev::producer_stats(d, now))
+            valid = false;
+        totals.calls += now.calls - previous.calls;
+        totals.bytes += now.bytes - previous.bytes;
+        totals.full += now.full - previous.full;
+        totals.pending += now.pending - previous.pending;
+        totals.events += now.events - previous.events;
+        totals.wait_ticks += now.wait_ticks - previous.wait_ticks;
+        detail = false;
+    }
+
+    template <class F> void measure(Family group, F call) {
+        if (!detail) {
+            call();
+            return;
+        }
+        auto& s = groups[group];
+        ++s.calls;
+        if (group < lock && !selected) {
+            call();
+            return;
+        }
+        ++s.hits;
+        LARGE_INTEGER a{}, b{}, c{}, d{};
+        QueryPerformanceCounter(&a);
+        QueryPerformanceCounter(&b);
+        QueryPerformanceCounter(&c);
+        call();
+        QueryPerformanceCounter(&d);
+        s.empty += static_cast<std::uint64_t>(b.QuadPart - a.QuadPart);
+        s.gross += static_cast<std::uint64_t>(d.QuadPart - c.QuadPart);
+    }
+
+    bool report(double n, double tick) const {
+        if (!valid || !cycles || !totals.calls || elapsed <= 0)
+            return false;
+        std::printf(
+            "producer frames=%.0f cycles=%.1f cpu_us=%.3f elapsed_us=%.3f "
+            "calls=%llu bytes=%llu full=%llu waits=%llu events=%llu "
+            "wait_us=%.3f\n",
+            n, static_cast<double>(cycles) / n,
+            static_cast<double>(cpu) / 10. / n,
+            static_cast<double>(elapsed) * tick, totals.calls, totals.bytes,
+            totals.full, totals.pending, totals.events,
+            static_cast<double>(totals.wait_ticks) * tick);
+        constexpr const char* names[count] = {
+            "changing", "repeated", "bindings", "constants",
+            "draws",    "lock",     "query",    "present"};
+        for (int i = 0; i < count; ++i) {
+            const auto& s = groups[i];
+            if (!s.calls)
+                continue;
+            if (!s.hits)
+                return false;
+            const auto net =
+                static_cast<double>(s.gross) - static_cast<double>(s.empty);
+            std::printf("producer_group %s hits=%llu calls=%llu gross=%llu "
+                        "empty=%llu elapsed_us=%.3f\n",
+                        names[i], s.hits, s.calls, s.gross, s.empty,
+                        net * static_cast<double>(s.calls) /
+                            static_cast<double>(s.hits) * tick);
+        }
+        return true;
+    }
+};
 // Median CPU time of one frame of `draws` textured quads, the vertex and
 // pixel constants set before each draw, then Present (interval immediate).
-double bench(IDirect3DDevice9* d, int frames, int draws) {
+double bench(IDirect3DDevice9* d, int frames, int draws, bool route = false,
+             const std::filesystem::path& dump = {}, bool open_list = false,
+             bool profile = false, ProducerMode mode = ProducerMode::off) {
     const auto vs_tokens = menu_vs();
     const auto ps_tokens = texture_ps();
     ComPtr<IDirect3DVertexShader9> vs;
@@ -1757,9 +2007,38 @@ double bench(IDirect3DDevice9* d, int frames, int draws) {
     d->SetTexture(0, texture.Get());
     d->SetStreamSource(0, buffer.Get(), 0, sizeof(Vertex));
     d->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+    dev::DirectStats previous;
+    ProducerTrial producer;
+    const auto traffic =
+        mode == ProducerMode::traffic ? std::make_unique<Traffic>() : nullptr;
+    ComPtr<IDirect3DQuery9> event;
+    if (mode == ProducerMode::extra &&
+        FAILED(d->CreateQuery(D3DQUERYTYPE_EVENT, &event)))
+        return -1;
+    dev::RouteProfile baseline{}, finish{};
+    static_assert(dev::DirectOptions::profile_warmup == 20);
+    std::array<std::vector<double>, 6> samples;
+    LARGE_INTEGER frequency{};
+    QueryPerformanceFrequency(&frequency);
     std::vector<double> times;
-    for (int f = 0; f < frames + 20; ++f) {
+    for (int f = 0; f < (open_list ? 1 : frames + 20); ++f) {
         const auto start = std::chrono::steady_clock::now();
+        const bool measure_frame =
+            mode != ProducerMode::off && f >= 20 && f < frames + 19;
+        if (measure_frame)
+            producer.begin(d, mode);
+        if (event) {
+            producer.measure(ProducerTrial::lock, [&] {
+                void* dest = nullptr;
+                if (FAILED(buffer->Lock(0, 0, &dest, 0))) {
+                    producer.valid = false;
+                    return;
+                }
+                std::memcpy(dest, q.data(), sizeof(q));
+                if (FAILED(buffer->Unlock()))
+                    producer.valid = false;
+            });
+        }
         d->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff000000U, 1.0F, 0);
         d->BeginScene();
         for (int i = 0; i < draws; ++i) {
@@ -1775,12 +2054,140 @@ double bench(IDirect3DDevice9* d, int frames, int draws) {
                                  0.0F,          1.0F};
             const float tint[4] = {static_cast<float>(i % 7) / 6.0F, 1.0F, 1.0F,
                                    1.0F};
-            d->SetVertexShaderConstantF(0, m, 4);
-            d->SetPixelShaderConstantF(0, tint, 1);
-            d->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2);
+            if (producer.detail) {
+                producer.seed = producer.seed * 1664525u + 1013904223u;
+                producer.selected = (producer.seed >> 26) == 0;
+            }
+            if (route) {
+                producer.measure(ProducerTrial::changing, [&] {
+                    d->SetRenderState(D3DRS_STENCILREF, i & 255);
+                });
+                producer.measure(
+                    i % 9 ? ProducerTrial::repeated : ProducerTrial::changing,
+                    [&] { d->SetRenderState(D3DRS_ALPHAREF, (i / 9) & 255); });
+                producer.measure(ProducerTrial::repeated, [&] {
+                    d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+                });
+            }
+            if (route && i % 9 == 0) {
+                producer.measure(ProducerTrial::bindings, [&] {
+                    d->SetRenderState(D3DRS_ALPHABLENDENABLE, (i / 9) & 1);
+                    d->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, (i / 9) & 1);
+                    d->SetSamplerState(0, D3DSAMP_MAGFILTER,
+                                       (i / 9) & 1 ? D3DTEXF_LINEAR
+                                                   : D3DTEXF_POINT);
+                    d->SetTexture(0, texture.Get());
+                });
+            }
+            producer.measure(ProducerTrial::constants, [&] {
+                if (traffic) {
+                    const auto& g = traffic->groups[i];
+                    for (unsigned j = 0; j < g.used; ++j) {
+                        const auto& w = g.writes[j];
+                        const HRESULT answer =
+                            w.first < 256
+                                ? d->SetVertexShaderConstantF(w.first, w.values,
+                                                              w.count)
+                                : d->SetPixelShaderConstantF(w.first - 256,
+                                                             w.values, w.count);
+                        if (answer != D3D_OK)
+                            producer.valid = false;
+                    }
+                } else {
+                    d->SetVertexShaderConstantF(0, m, 4);
+                    d->SetPixelShaderConstantF(0, tint, 1);
+                }
+            });
+            producer.measure(ProducerTrial::draws, [&] {
+                if (route && i % 13 == 0) {
+                    d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q.data(),
+                                       sizeof(Vertex));
+                    d->SetStreamSource(0, buffer.Get(), 0, sizeof(Vertex));
+                } else {
+                    d->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2);
+                }
+            });
+        }
+        if (event) {
+            producer.measure(ProducerTrial::query, [&] {
+                if (FAILED(event->Issue(D3DISSUE_END)) ||
+                    FAILED(event->GetData(nullptr, 0, 0)))
+                    producer.valid = false;
+            });
         }
         d->EndScene();
-        d->Present(nullptr, nullptr, nullptr, nullptr);
+        // Release all application references while the commands are still
+        // queued. The caller follows with Reset, loss or final Release.
+        if (open_list)
+            return 1;
+        if (route && f == frames + 19) {
+            ComPtr<IDirect3DSurface9> bb;
+            Image image;
+            if (FAILED(d->GetRenderTarget(0, &bb)) ||
+                !read_back(d, bb.Get(), kWidth, kHeight, image, why) ||
+                std::all_of(image.begin(), image.end(),
+                            [&](auto px) { return px == image.front(); })) {
+                std::printf("road readback failed: %s\n", why.c_str());
+                return -1;
+            }
+            std::filesystem::create_directories(dump);
+            const auto path = dump / "road.ppm";
+            write_ppm(path, image, kWidth, kHeight);
+            if (std::filesystem::file_size(dump / "road.ppm.rgba") !=
+                image.size() * sizeof(image[0]))
+                return -1;
+        }
+        HRESULT presented{};
+        producer.measure(ProducerTrial::present, [&] {
+            presented = d->Present(nullptr, nullptr, nullptr, nullptr);
+        });
+        if (measure_frame)
+            producer.finish(d);
+        if (FAILED(presented))
+            return -1;
+        if (route) {
+            dev::DirectStats next;
+            if (!dev::direct_device_stats(d, next) || next.refusals ||
+                next.skipped_draws) {
+                std::printf("road refused: %s\n", next.first_refusal.c_str());
+                return -1;
+            }
+            if (f >= 20 && f < frames + 19) {
+                const auto& a = previous.route;
+                const auto& b = next.route;
+                if (next.draws - previous.draws !=
+                        static_cast<unsigned>(draws) ||
+                    next.presents - previous.presents != 1 ||
+                    next.view_tables - previous.view_tables <
+                        static_cast<unsigned>((draws + 8) / 9) ||
+                    next.upload_bytes - previous.upload_bytes <
+                        static_cast<unsigned>((draws + 12) / 13) * sizeof(q) ||
+                    b.elapsed <= a.elapsed) {
+                    std::printf("road invalid frame %d: draws %llu presents "
+                                "%llu tables %llu bytes %llu ticks %lld\n",
+                                f, next.draws - previous.draws,
+                                next.presents - previous.presents,
+                                next.view_tables - previous.view_tables,
+                                next.upload_bytes - previous.upload_bytes,
+                                b.elapsed - a.elapsed);
+                    return -1;
+                }
+                std::array<std::int64_t, 6> values{
+                    b.elapsed - a.elapsed,     b.state - a.state,
+                    b.constants - a.constants, b.descriptors - a.descriptors,
+                    b.upload - a.upload,       b.draw - a.draw};
+                values[5] -= values[3] + values[4];
+                for (std::size_t k = 0; k < values.size(); ++k)
+                    samples[k].push_back(
+                        static_cast<double>(values[k]) * 1e6 /
+                        static_cast<double>(frequency.QuadPart));
+            }
+            if (f == 19)
+                baseline = next.profile;
+            if (f == frames + 18)
+                finish = next.profile;
+            previous = next;
+        }
         const auto end = std::chrono::steady_clock::now();
         if (f >= 20) {
             times.push_back(
@@ -1792,6 +2199,74 @@ double bench(IDirect3DDevice9* d, int frames, int draws) {
     d->SetVertexShader(nullptr);
     d->SetPixelShader(nullptr);
     d->SetVertexDeclaration(nullptr);
+    if (route) {
+        for (auto& col : samples)
+            std::sort(col.begin(), col.end());
+        auto median = [&](std::size_t i) {
+            return samples[i][samples[i].size() / 2];
+        };
+        std::printf("road n=%zu draws=%d tables_total=%llu total_us=%.2f "
+                    "states=%.2f constants=%.2f descriptors=%.2f "
+                    "upload=%.2f draw=%.2f\n",
+                    samples[0].size(), draws, previous.view_tables, median(0),
+                    median(1), median(2), median(3), median(4), median(5));
+        if (profile) {
+            // Last frame reads back the render target. All queries from
+            // earlier submissions must have arrived by its presentation.
+            const auto& end = previous.profile;
+            const auto& a = baseline;
+            const auto& b = finish;
+            if (end.errors || end.gpu_lists != b.submits || !b.submits ||
+                b.cycles <= a.cycles || b.cpu_100ns <= a.cpu_100ns ||
+                !(end.gpu_us > 0) || b.submits != end.submits) {
+                std::printf("invalid profile errors=%llu gpu=%llu lists=%llu\n",
+                            end.errors, end.gpu_lists, b.submits);
+                return -1;
+            }
+            const double n = dev::DirectOptions::profile_frames;
+            const auto us = 1e6 / static_cast<double>(frequency.QuadPart) / n;
+            if (mode != ProducerMode::off && !producer.report(n, us))
+                return -1;
+            const double cpu =
+                static_cast<double>(b.cpu_100ns - a.cpu_100ns) / 10. / n;
+            const double cycles = static_cast<double>(b.cycles - a.cycles);
+            std::printf(
+                "profile frames=%.0f cpu_us=%.3f cycles=%.1f "
+                "submits=%llu submit_us=%.3f submit_cycles=%.1f "
+                "gpu_us=%.3f drains=%llu busy=%llu full=%llu "
+                "waits=%llu events=%llu wait_us=%.3f "
+                "drain_us=%.3f fences=%llu fence_us=%.3f\n",
+                n, cpu, cycles / n, b.submits,
+                static_cast<double>(b.submit_ticks - a.submit_ticks) * us,
+                static_cast<double>(b.submit_cycles - a.submit_cycles) / n,
+                end.gpu_us / n, b.drains - a.drains, b.busy - a.busy,
+                b.full - a.full, b.pending_waits - a.pending_waits,
+                b.event_calls - a.event_calls,
+                static_cast<double>(b.wait_ticks - a.wait_ticks) * us,
+                static_cast<double>(b.drain_ticks - a.drain_ticks) * us,
+                b.fences - a.fences,
+                static_cast<double>(b.fence_ticks - a.fence_ticks) * us);
+            if (b.calls > a.calls) {
+                const auto hits = b.samples - a.samples;
+                if (!hits)
+                    return -1;
+                const double gross =
+                    static_cast<double>(b.sample_cycles - a.sample_cycles);
+                const double probe =
+                    static_cast<double>(b.empty_cycles - a.empty_cycles);
+                const auto estimate = (gross - probe) *
+                                      static_cast<double>(b.calls - a.calls) /
+                                      static_cast<double>(hits);
+                std::printf("record samples=%llu calls=%llu gross=%.0f "
+                            "probe=%.0f estimated_cycles_per_frame=%.1f\n",
+                            hits, b.calls - a.calls, gross, probe,
+                            estimate / n);
+                if (estimate <= 0 || estimate > cycles)
+                    return -1;
+            }
+        }
+        return median(0);
+    }
     std::sort(times.begin(), times.end());
     return times.empty() ? -1.0 : times[times.size() / 2];
 }
@@ -1922,7 +2397,13 @@ D3DPRESENT_PARAMETERS parameters(HWND window) {
 int census_lines = 0;
 std::string paired_interval;
 std::string last_census;
+bool rendering_confirmed = false;
+bool closing_frame = false;
 void trial_log(const char* event, const char* detail, void*) noexcept {
+    if (std::string_view(event) == "d3d12-direct-road-close")
+        closing_frame = std::string_view(detail) == "144 0 0";
+    if (std::string_view(event) == "d3d12-direct-rendering-thread")
+        rendering_confirmed = std::string_view(detail) == "on";
     std::printf("  [%s] %s\n", event, detail);
     if (std::string_view(event) == "d3d12-direct-interval")
         paired_interval = detail;
@@ -2512,11 +2993,399 @@ FpuPoints fpu_points(IDirect3D9* factory, HWND window, HWND preserve_window) {
 }
 #endif
 
+// The rectangle covers every sample. Only the texture's alpha cuts a
+// diagonal through the middle, so geometry cannot explain a grey pixel.
+// Its slope spreads the four sample positions over one, two and three hits.
+bool alpha_trial(IDirect3D9* inner, HWND window,
+                 const dev::DirectOptions& source, DWORD behavior,
+                 const wchar_t* flag, bool fail, Image& image) {
+    constexpr wchar_t name[] = L"TDUR_ALPHA_SAMPLES";
+    if (!SetEnvironmentVariableW(name, flag) &&
+        (flag || GetLastError() != ERROR_ENVVAR_NOT_FOUND))
+        return false;
+    const bool enabled = flag && std::wstring_view(flag) == L"1";
+    dev::DirectOptions options;
+    options.warp = true;
+    options.render_thread = source.render_thread;
+    options.programs = source.programs;
+    options.warp_fail_alpha_samples = fail;
+    ComPtr<IDirect3D9> factory;
+    factory.Attach(dev::create_direct3d9(inner, options));
+    auto p = parameters(window);
+    constexpr UINT n = 64;
+    p.BackBufferWidth = n;
+    p.BackBufferHeight = n;
+    ComPtr<IDirect3DDevice9> d;
+    if (!factory ||
+        FAILED(factory->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
+                                     behavior, &p, &d)) ||
+        !dev::is_direct_device(d.Get()))
+        return false;
+    ComPtr<IDirect3DSurface9> ms, resolved;
+    ComPtr<IDirect3DTexture9> tex;
+    ComPtr<IDirect3DVertexShader9> vs;
+    ComPtr<IDirect3DPixelShader9> ps;
+    ComPtr<IDirect3DVertexDeclaration9> decl;
+    const D3DVERTEXELEMENT9 elements[] = {
+        {0, 0, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION,
+         0},
+        {0, 16, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT,
+         D3DDECLUSAGE_TEXCOORD, 0},
+        {0, 24, D3DDECLTYPE_D3DCOLOR, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_COLOR,
+         0},
+        D3DDECL_END()};
+    std::string why;
+    const auto v = menu_vs();
+    const auto f = texture_ps();
+    if (FAILED(d->CreateRenderTarget(n, n, D3DFMT_A8R8G8B8,
+                                     D3DMULTISAMPLE_4_SAMPLES, 0, FALSE, &ms,
+                                     nullptr)) ||
+        FAILED(d->CreateRenderTarget(n, n, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE,
+                                     0, FALSE, &resolved, nullptr)) ||
+        FAILED(d->CreateTexture(2, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED,
+                                &tex, nullptr)) ||
+        !fill_texture(
+            tex.Get(), 0, 1,
+            [](std::byte* row, UINT) {
+                constexpr DWORD split[] = {0x00ffffffU, 0xffffffffU};
+                std::memcpy(row, split, sizeof(split));
+            },
+            why) ||
+        FAILED(d->CreateVertexDeclaration(elements, &decl)) ||
+        FAILED(d->CreateVertexShader(reinterpret_cast<const DWORD*>(v.data()),
+                                     &vs)) ||
+        FAILED(d->CreatePixelShader(reinterpret_cast<const DWORD*>(f.data()),
+                                    &ps)))
+        return false;
+    const float tint[] = {1, 1, 1, 1};
+    if (FAILED(d->SetDepthStencilSurface(nullptr)) ||
+        FAILED(d->SetVertexDeclaration(decl.Get())) ||
+        FAILED(d->SetVertexShader(vs.Get())) ||
+        FAILED(d->SetPixelShader(ps.Get())) ||
+        FAILED(d->SetPixelShaderConstantF(0, tint, 1)) ||
+        FAILED(d->SetTexture(0, tex.Get())) ||
+        FAILED(d->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP)) ||
+        FAILED(d->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR)) ||
+        FAILED(d->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR)) ||
+        FAILED(d->SetRenderState(D3DRS_ZENABLE, FALSE)) ||
+        FAILED(d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE)) ||
+        FAILED(d->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER)) ||
+        FAILED(d->SetRenderState(D3DRS_ALPHAREF, 127)))
+        return false;
+    ortho(d.Get(), 64, 64);
+    auto q = quad(-1, -1, 65, 65, 0.5F, 0xffffffffU);
+    for (auto& vertex : q) {
+        vertex.u = 0.5F + (vertex.x + vertex.y * 0.9375F - 43.875F) / 64.0F;
+        vertex.v = 0.5F;
+    }
+    const auto draw = [&](IDirect3DSurface9* target, BOOL test, BOOL blend) {
+        return SUCCEEDED(d->SetRenderTarget(0, target)) &&
+               SUCCEEDED(d->SetRenderState(D3DRS_ALPHATESTENABLE, test)) &&
+               SUCCEEDED(d->SetRenderState(D3DRS_ALPHABLENDENABLE, blend)) &&
+               SUCCEEDED(d->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 1, 0)) &&
+               SUCCEEDED(d->BeginScene()) &&
+               SUCCEEDED(d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q.data(),
+                                            sizeof(Vertex))) &&
+               SUCCEEDED(d->EndScene());
+    };
+    if (!draw(ms.Get(), TRUE, TRUE) || !draw(ms.Get(), FALSE, FALSE) ||
+        !draw(resolved.Get(), TRUE, FALSE) || !draw(ms.Get(), TRUE, FALSE) ||
+        FAILED(d->SetRenderTarget(0, resolved.Get())) ||
+        FAILED(d->StretchRect(ms.Get(), nullptr, resolved.Get(), nullptr,
+                              D3DTEXF_NONE)) ||
+        !read_back(d.Get(), resolved.Get(), n, n, image, why, D3DFMT_A8R8G8B8))
+        return false;
+    dev::DirectStats stats;
+    if (!dev::direct_device_stats(d.Get(), stats) || stats.draws != 4 ||
+        stats.refusals || stats.skipped_draws ||
+        stats.alpha_sample_draws != (enabled && !fail ? 1U : 0U) ||
+        stats.alpha_sample_fallbacks != (enabled && fail ? 1U : 0U))
+        return false;
+    std::array<bool, 256> levels{};
+    for (UINT y = 0; y < n; ++y) {
+        for (UINT x = 0; x < n; ++x) {
+            const auto pixel = image[y * n + x];
+            const auto grey = pixel & 255U;
+            const auto edge = static_cast<float>(x) +
+                              static_cast<float>(y) * 0.9375F - 43.875F;
+            if ((pixel & 0xffffffU) != grey * 0x010101U ||
+                (edge < -1 && pixel != 0) || (edge > 1 && grey != 255))
+                return false;
+            if (grey && grey != 255)
+                levels[grey] = true;
+        }
+    }
+    const auto partial = std::count(levels.begin(), levels.end(), true);
+    return enabled && !fail ? partial >= 2 : partial == 0;
+}
+
+void alpha_trials(IDirect3D9* inner, HWND window, dev::DirectOptions options,
+                  DWORD behavior) {
+#if TDUR_D3D9DEV_DXC
+    // The variant is compiled by FXC, as are the programs of the players. One
+    // pipeline cannot mix FXC and DXC, so this trial leaves the DXC store.
+    auto fxc = sm2::FxcCompiler::load();
+    if (!fxc) {
+        check(false, "alpha compiler");
+        return;
+    }
+    options.programs = std::make_shared<CompiledSource<sm2::FxcCompiler>>(
+        std::move(*fxc), std::filesystem::path{});
+#endif
+    constexpr wchar_t name[] = L"TDUR_ALPHA_SAMPLES";
+    std::array<wchar_t, 32768> old{};
+    SetLastError(ERROR_SUCCESS);
+    const auto length = GetEnvironmentVariableW(name, old.data(),
+                                                static_cast<DWORD>(old.size()));
+    const bool absent = !length && GetLastError() == ERROR_ENVVAR_NOT_FOUND;
+    if (length >= old.size()) {
+        check(false, "alpha environment length");
+        return;
+    }
+    Image original, off, sampled, failed;
+    check(
+        alpha_trial(inner, window, options, behavior, nullptr, false, original),
+        "alpha absent: binary cutout");
+    check(alpha_trial(inner, window, options, behavior, L"0", false, off) &&
+              off == original,
+          "alpha off: identical BGRA");
+    check(alpha_trial(inner, window, options, behavior, L"1", false, sampled) &&
+              sampled != original,
+          "alpha 4x: multiple resolved edge levels");
+    check(alpha_trial(inner, window, options, behavior, L"1", true, failed) &&
+              failed == original,
+          "alpha compilation fallback: identical BGRA");
+    check(SetEnvironmentVariableW(name, absent ? nullptr : old.data()) != FALSE,
+          "restore test environment");
+}
+
+// Same WARP-only workload on the immediate device and its queued facade.
+// Capture a native one-pixel overlay after the scene has been reduced.
+struct ScaleProbe {
+    IDirect3DDevice9* device = nullptr;
+    IDirect3DSurface9* target = nullptr;
+    HRESULT result = E_FAIL;
+};
+
+void scale_overlay(HWND, std::int64_t, void* context) noexcept {
+    auto& p = *static_cast<ScaleProbe*>(context);
+    const RECT mark{17, 17, 18, 18};
+    p.result = p.device->ColorFill(p.target, &mark, 0xffff0000U);
+}
+
+bool scale_trial(IDirect3D9* inner, HWND window,
+                 const dev::DirectOptions& source, DWORD behavior,
+                 unsigned request, bool low_budget, Image& result) {
+    ScaleProbe probe;
+    dev::DirectOptions options;
+    options.warp = true;
+    options.render_thread = source.render_thread;
+    options.programs = source.programs;
+    options.defer_targets = true;
+    options.context = &probe;
+    options.overlay = scale_overlay;
+    options.capture_wanted = trial_capture_wanted;
+    options.capture_ready = trial_capture_ready;
+    if (request)
+        options.render_scale = request;
+    if (low_budget)
+        options.warp_scale_budget = 0;
+    ComPtr<IDirect3D9> factory;
+    factory.Attach(dev::create_direct3d9(inner, options));
+    auto p = parameters(window);
+    constexpr UINT n = 64;
+    p.BackBufferWidth = n;
+    p.BackBufferHeight = n;
+    ComPtr<IDirect3DDevice9> d;
+    if (!factory ||
+        FAILED(factory->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
+                                     behavior, &p, &d)) ||
+        !dev::is_direct_device(d.Get()))
+        return false;
+    const bool enlarged = request > 100 && !low_budget;
+    dev::DirectStats start;
+    if (!dev::direct_device_stats(d.Get(), start) ||
+        start.render_scale != (enlarged ? request : 100U) ||
+        start.scale_fallbacks != (low_budget ? 1U : 0U) ||
+        start.scale_targets != (enlarged ? 2U : 0U))
+        return false;
+    std::string why;
+    {
+        ComPtr<IDirect3DSurface9> bb, off;
+        D3DSURFACE_DESC info{};
+        if (FAILED(d->GetRenderTarget(0, &bb)) ||
+            FAILED(d->CreateRenderTarget(n, n, D3DFMT_X8R8G8B8,
+                                         D3DMULTISAMPLE_NONE, 0, FALSE, &off,
+                                         nullptr)) ||
+            FAILED(off->GetDesc(&info)) || info.Width != n ||
+            info.Height != n ||
+            FAILED(d->ColorFill(off.Get(), nullptr, 0xff000000U)))
+            return false;
+        for (LONG y = 0; y < 64; y += 8) {
+            for (LONG x = 0; x < 64; x += 8) {
+                if (((x ^ y) & 8) == 0)
+                    continue;
+                const RECT cell{x, y, x + 8, y + 8};
+                if (FAILED(d->ColorFill(off.Get(), &cell, 0xffffffffU)))
+                    return false;
+            }
+        }
+        if (FAILED(d->StretchRect(off.Get(), nullptr, bb.Get(), nullptr,
+                                  D3DTEXF_NONE)))
+            return false;
+        const D3DVIEWPORT9 vp{8, 8, 48, 48, 0, 1};
+        const RECT clip{4, 24, 44, 60};
+        if (FAILED(d->SetViewport(&vp)) || FAILED(d->SetScissorRect(&clip)) ||
+            FAILED(d->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE)) ||
+            FAILED(d->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff00ff00U, 1, 0)))
+            return false;
+        Image board;
+        if (!read_back(d.Get(), bb.Get(), n, n, board, why))
+            return false;
+        for (UINT y = 0; y < n; ++y)
+            for (UINT x = 0; x < n; ++x) {
+                const bool inside = x >= 8 && x < 44 && y >= 24 && y < 56;
+                const auto rgb = inside           ? 0x00ff00U
+                                 : ((x ^ y) & 8U) ? 0xffffffU
+                                                  : 0U;
+                if ((board[y * n + x] & 0xffffffU) != rgb)
+                    return false;
+            }
+        ComPtr<IDirect3DTexture9> white;
+        if (FAILED(d->CreateTexture(1, 1, 1, 0, D3DFMT_A8R8G8B8,
+                                    D3DPOOL_MANAGED, &white, nullptr)) ||
+            !fill_texture(
+                white.Get(), 0, 1,
+                [](std::byte* row, UINT) { std::memset(row, 255, 4); }, why))
+            return false;
+        struct Point {
+            float x, y, z, rhw;
+            DWORD colour;
+            float u, v;
+        };
+        constexpr Point corners[] = {{7.5F, 7.5F, 0.5F, 1, 0xff0000ffU, 0, 0},
+                                     {55.5F, 7.5F, 0.5F, 1, 0xff0000ffU, 0, 0},
+                                     {7.5F, 55.5F, 0.5F, 1, 0xff0000ffU, 0, 0}};
+        d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+        d->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+        d->SetRenderState(D3DRS_LIGHTING, FALSE);
+        d->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+        d->SetTexture(0, white.Get());
+        d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+        d->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        d->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+        d->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+        d->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+        d->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+        d->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+        if (FAILED(d->BeginScene()) ||
+            FAILED(d->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, corners,
+                                      sizeof(Point))) ||
+            FAILED(d->EndScene()))
+            return false;
+        d->SetTexture(0, nullptr);
+        if (!read_back(d.Get(), bb.Get(), n, n, result, why))
+            return false;
+        unsigned edges = 0;
+        for (UINT y = 0; y < n; ++y)
+            for (UINT x = 0; x < n; ++x) {
+                const auto i = y * n + x;
+                const auto rgb = result[i] & 0xffffffU;
+                // The footprint may straddle a texel crossing the line
+                // even one logical pixel to either side at fractional scales.
+                if (x < 8 || x >= 44 || y < 24 || y >= 56 || x + y >= 65) {
+                    if (rgb != (board[i] & 0xffffffU))
+                        return false;
+                } else if (x + y < 62) {
+                    if (rgb != 255U)
+                        return false;
+                } else if (rgb != 255U && rgb != 0x00ff00U)
+                    ++edges;
+            }
+        if ((edges != 0) != enlarged)
+            return false;
+        probe.device = d.Get();
+        probe.target = bb.Get();
+        capture_armed = true;
+        captured.clear();
+        dev::DirectStats end;
+        if (FAILED(d->Present(nullptr, nullptr, nullptr, nullptr)) ||
+            !dev::direct_device_stats(d.Get(), end) || FAILED(probe.result) ||
+            captured_width != n || captured_height != n ||
+            captured.size() != result.size() || end.refusals ||
+            end.skipped_draws || end.scale_targets != (enlarged ? 3U : 0U) ||
+            end.scale_reductions != (enlarged ? 1U : 0U) ||
+            end.stretch_draws != (enlarged ? 3U : 0U))
+            return false;
+        for (std::size_t i = 0; i < result.size(); ++i) {
+            const auto expected =
+                i == 17 * n + 17 ? 0xff0000U : result[i] & 0xffffffU;
+            if ((captured[i] & 0xffffffU) != expected)
+                return false;
+        }
+    }
+    DWORD quality = 0;
+    if (request == 150 &&
+        SUCCEEDED(inner->CheckDeviceMultiSampleType(
+            D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DFMT_A16B16G16R16F, TRUE,
+            D3DMULTISAMPLE_4_SAMPLES, &quality)) &&
+        quality) {
+        ComPtr<IDirect3DSurface9> ms, resolved, bb;
+        ComPtr<IDirect3DTexture9> hdr;
+        Image pixels;
+        if (FAILED(d->CreateRenderTarget(n, n, D3DFMT_A16B16G16R16F,
+                                         D3DMULTISAMPLE_4_SAMPLES, 0, FALSE,
+                                         &ms, nullptr)) ||
+            FAILED(d->CreateTexture(n, n, 1, D3DUSAGE_RENDERTARGET,
+                                    D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &hdr,
+                                    nullptr)) ||
+            FAILED(hdr->GetSurfaceLevel(0, &resolved)) ||
+            FAILED(d->GetRenderTarget(0, &bb)) ||
+            FAILED(d->ColorFill(ms.Get(), nullptr, 0xffff00ffU)) ||
+            FAILED(d->StretchRect(ms.Get(), nullptr, resolved.Get(), nullptr,
+                                  D3DTEXF_NONE)) ||
+            FAILED(d->StretchRect(resolved.Get(), nullptr, bb.Get(), nullptr,
+                                  D3DTEXF_LINEAR)) ||
+            !read_back(d.Get(), bb.Get(), n, n, pixels, why) ||
+            !std::all_of(pixels.begin(), pixels.end(), [](auto pixel) {
+                return (pixel & 0xffffffU) == 0xff00ffU;
+            }))
+            return false;
+    }
+    p.BackBufferWidth = 81;
+    p.BackBufferHeight = 65;
+    if (FAILED(d->Reset(&p)) || !cleared_to(d.Get(), 81, 65, 0x3377bbU))
+        return false;
+    dev::DirectStats resized;
+    if (!dev::direct_device_stats(d.Get(), resized) ||
+        resized.render_scale != start.render_scale || resized.refusals)
+        return false;
+    if (enlarged) {
+        // A readable target cannot transparently change its pitch.
+        ComPtr<IDirect3DSurface9> lockable;
+        if (FAILED(d->CreateRenderTarget(81, 65, D3DFMT_X8R8G8B8,
+                                         D3DMULTISAMPLE_NONE, 0, TRUE,
+                                         &lockable, nullptr)) ||
+            !dev::direct_device_stats(d.Get(), resized) ||
+            resized.render_scale != 100 || resized.scale_fallbacks != 1 ||
+            !cleared_to(d.Get(), 81, 65, 0x775533U))
+            return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     bool warp = false;
-    bool threaded = false;
+    bool threaded = false, road = false, detail_road = false;
+    bool road_life = false, helpers = false;
+    ProducerMode producer = ProducerMode::off;
+    bool profile = false, sample = false;
+    static_assert(!dev::use_draw_recorder(true, 0));
+    static_assert(!dev::use_draw_recorder(true, 4));
+    static_assert(dev::use_draw_recorder(true, 5));
+    static_assert(!dev::use_draw_recorder(false, 32));
     bool hardware = false;
     bool run_bench = false, run_motion = false, fxc = false;
     std::filesystem::path cache;
@@ -2524,7 +3393,33 @@ int main(int argc, char** argv) {
     std::filesystem::path dump;
     for (int i = 1; i < argc; ++i) {
         const std::string_view a = argv[i];
-        if (a == "--thread") {
+        if (a == "--producer-traffic") {
+            if (producer != ProducerMode::off)
+                return 2;
+            producer = ProducerMode::traffic;
+        } else if (a == "--producer" || a == "--producer-detail" ||
+            a == "--producer-extra") {
+            if (producer != ProducerMode::off)
+                return 2;
+            producer = a == "--producer"
+                           ? ProducerMode::plain
+                           : (a == "--producer-detail" ? ProducerMode::detail
+                                                       : ProducerMode::extra);
+        } else if (a == "--road-profile" || a == "--road-sample") {
+            if (road)
+                return 2;
+            road = profile = true;
+            sample = a == "--road-sample";
+        } else if (a == "--helpers") {
+            helpers = true;
+        } else if (a == "--road-life") {
+            road_life = true;
+        } else if (a == "--road" || a == "--road-detail") {
+            road = true;
+            if (profile)
+                return 2;
+            detail_road = a == "--road-detail";
+        } else if (a == "--thread") {
             // The same comparison, our calls on their own thread.
             threaded = true;
         } else if (a == "--warp") {
@@ -2553,10 +3448,33 @@ int main(int argc, char** argv) {
             dump = argv[++i];
         }
     }
-    if (warp == hardware ||
-        (fxc && (!warp || !cache.empty() || !write_cache.empty()))) {
+    if (hardware && profile) {
+        wchar_t stop[32768];
+        const DWORD size =
+            GetEnvironmentVariableW(L"TDUR_GPU_SAFETY_STOP", stop, 32768);
+        if (!size || size >= 32768)
+            return 9;
+        auto latch = std::filesystem::path(stop);
+        if (std::filesystem::exists(latch) ||
+            !std::filesystem::is_regular_file(
+                latch.replace_extension(".baseline")))
+            return 9;
+    }
+    if ((producer != ProducerMode::off && (!profile || sample)) ||
+        (helpers && ((!warp && !profile) || !threaded || sample)) ||
+        (road_life && (road || !warp || !threaded)) ||
+        (profile && (!fxc || run_bench || run_motion)) ||
+        (road && ((!warp && !profile) || !threaded || dump.empty())) ||
+        warp == hardware ||
+        (fxc &&
+         ((!warp && !profile) || !cache.empty() || !write_cache.empty()))) {
         std::printf("usage: d3d9dev_gpu_test --warp|--hardware [--cache DIR] "
-                    "[--write-cache DIR] [--dump DIR] [--motion] [--fxc]\n");
+                    "[--write-cache DIR] [--dump DIR] [--motion] [--fxc] "
+                    "[--thread] [--helpers] "
+                    "[--producer|--producer-detail|--producer-extra|--producer-"
+                    "traffic] "
+                    "[--road|--road-detail|--road-life|--road-profile|--road-"
+                    "sample]\n");
         return 2;
     }
     std::shared_ptr<dev::ProgramSource> programs;
@@ -2645,7 +3563,13 @@ int main(int argc, char** argv) {
     dev::DirectOptions options;
     options.warp = warp;
     options.render_thread = threaded;
-    options.measure_methods = warp;
+    options.record_draws = helpers;
+    options.measure_methods = warp && !road;
+    options.route_clock = road || road_life;
+    options.route_detail = detail_road;
+    options.measure_producer = producer != ProducerMode::off;
+    options.route_profile = profile;
+    options.sample_recording = sample;
     options.programs = programs;
     options.log = trial_log;
     options.presented = trial_presented;
@@ -2684,6 +3608,74 @@ int main(int argc, char** argv) {
     if (FAILED(created) || !dev::is_direct_device(device.Get())) {
         std::printf("d3d9dev_gpu: %d checks, %d failures\n", checks, failures);
         return 1;
+    }
+    const bool expect_helper = dev::use_draw_recorder(
+        helpers, GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
+    if (road_life) {
+        if (!rendering_confirmed)
+            return 1;
+        auto record = [&] {
+            return bench(device.Get(), 0, 144, true, {}, true) > 0;
+        };
+        dev::DirectStats stats;
+        auto submitted = [&](unsigned count) {
+            return dev::direct_device_stats(device.Get(), stats) &&
+                   (stats.recorded_calls > 0) == expect_helper &&
+                   stats.draws == count * 144 &&
+                   stats.view_tables >= count * 16 && stats.refusals == 0 &&
+                   stats.skipped_draws == 0;
+        };
+        check(record() &&
+                  SUCCEEDED(
+                      device->Present(nullptr, nullptr, nullptr, nullptr)) &&
+                  submitted(1) && stats.presents == 1,
+              "road end of frame after queued draws");
+        auto fresh = parameters(w2);
+        check(record() && SUCCEEDED(device->Reset(&fresh)) && submitted(2) &&
+                  device->TestCooperativeLevel() == D3D_OK,
+              "road Reset with an open command list");
+        if (failures)
+            return 1;
+        check(
+            record() &&
+                SUCCEEDED(dev::direct_device_simulate_removal(device.Get())) &&
+                submitted(3) &&
+                device->TestCooperativeLevel() == D3DERR_DEVICELOST &&
+                device->Reset(&fresh) == D3DERR_DEVICELOST &&
+                device->Present(nullptr, nullptr, nullptr, nullptr) ==
+                    D3DERR_DEVICELOST,
+            "road permanent loss with an open command list");
+        check(device.Detach()->Release() == 0 && destroyed_calls == 1,
+              "road release after removal");
+        auto last = parameters(w3);
+        rendering_confirmed = false;
+        closing_frame = false;
+        if (FAILED(ours->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, w3,
+                                      ours_behavior, &last, &device)) ||
+            !dev::is_direct_device(device.Get()) || !rendering_confirmed)
+            return 1;
+        // Do not drain through stats, readback or presentation here.
+        check(record() && device.Detach()->Release() == 0 &&
+                  destroyed_calls == 2 && closing_frame,
+              "road last Release with queued draws and no Present");
+        std::printf("road lifetime checks=%d failures=%d\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (road) {
+        if (!rendering_confirmed)
+            return 1;
+        const int frames =
+            profile ? int(dev::DirectOptions::profile_frames) + 1 : 62;
+        const auto cost =
+            bench(device.Get(), frames,
+                  producer == ProducerMode::traffic ? Traffic::draws : 3600,
+                  true, dump, false, profile, producer);
+        dev::DirectStats stats;
+        if (!dev::direct_device_stats(device.Get(), stats) ||
+            (stats.recorded_calls > 0) != expect_helper)
+            return 1;
+        std::printf("recorded calls=%llu\n", stats.recorded_calls);
+        return cost > 0 && !failures ? 0 : 1;
     }
     DWORD quality = 0;
     const bool msaa = SUCCEEDED(inner->CheckDeviceMultiSampleType(
@@ -2739,6 +3731,7 @@ int main(int argc, char** argv) {
     };
     if (threaded) {
         worker(2);
+        check_constants(device.Get());
     } else {
         std::jthread one(worker, 2), two(worker, 3);
     }
@@ -3354,6 +4347,23 @@ int main(int argc, char** argv) {
     }
     witness.Reset();
 
+    if (warp) {
+        alpha_trials(inner.Get(), w3, options, ours_behavior);
+        Image baseline, scaled;
+        check(scale_trial(inner.Get(), w3, options, ours_behavior, 0, false,
+                          baseline),
+              "scale default");
+        for (const unsigned scale : {100U, 125U, 150U, 200U}) {
+            check(scale_trial(inner.Get(), w3, options, ours_behavior, scale,
+                              false, scaled) &&
+                      (scale == 100 ? scaled == baseline : scaled != baseline),
+                  std::string("scale ") + std::to_string(scale));
+        }
+        check(scale_trial(inner.Get(), w3, options, ours_behavior, 200, true,
+                          scaled) &&
+                  scaled == baseline,
+              "scale low budget restores original bytes");
+    }
     // Fallback: our IDirect3D9 without program source gives D3D9On12.
     {
         dev::DirectOptions none;

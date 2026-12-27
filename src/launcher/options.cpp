@@ -66,6 +66,8 @@ constexpr TargetRule kWithFrameCap{Availability::needs_capability, kNextPlayer,
                                    "frame-cap-choice"};
 constexpr TargetRule kWithPanel{Availability::needs_capability, kNextPlayer,
                                 "performance-panel"};
+constexpr TargetRule kWithSettingsPage{Availability::needs_capability,
+                                       kNextPlayer, "settings-page"};
 constexpr TargetRule kWithLanguage{Availability::needs_capability, kNextPlayer,
                                    "game-language"};
 // The preset "game settings" writes nothing: the game keeps its own
@@ -77,6 +79,15 @@ constexpr std::string_view kUnderPreset[] = {
     "graphics.antialiasing", "graphics.hdri", "graphics.detail",
     "graphics.brightness",   "graphics.anisotropy", "graphics.view_distance"};
 
+// "auto" first, then "off": a player that lacks the automatic mode takes the
+// first choice left, which must never force the direct renderer.
+constexpr Choice kDirect[] = {{"auto", {"Automatique", "Automatic"}},
+                              {"off", {"Non", "Off"}},
+                              {"on", {"Oui", "On"}}};
+constexpr Choice kRenderScale[] = {{"100", {"100 %", "100%"}},
+                                   {"125", {"125 %", "125%"}},
+                                   {"150", {"150 %", "150%"}},
+                                   {"200", {"200 %", "200%"}}};
 constexpr Choice kOnOff[] = {{"on", {"Oui", "On"}}, {"off", {"Non", "Off"}}};
 constexpr Choice kPreset[] = {
     {"maximum", {"Maximum", "Maximum"}},
@@ -198,8 +209,13 @@ constexpr Choice kDeadZone[] = {
     {"15", {"15 %", "15%"}},   {"20", {"20 %", "20%"}}, {"25", {"25 %", "25%"}},
     {"30", {"30 %", "30%"}}};
 constexpr Choice kLauncherLanguage[] = {{"auto", {"Automatique", "Automatic"}},
-                                        {"fr", {"Français", "Français"}},
-                                        {"en", {"English", "English"}}};
+    {"fr", {"Français", "Français"}},
+    {"en", {"English", "English"}},
+    {"de", {"Deutsch", "Deutsch"}},
+    {"pt", {"Português (Portugal)", "Português (Portugal)"}},
+    {"es", {"Español", "Español"}},
+    {"it", {"Italiano", "Italiano"}},
+    {"ru", {"Русский", "Русский"}}};
 constexpr Choice kInstallUpdates[] = {
     {"automatic", {"Automatiquement", "Automatically"}},
     {"ask", {"Me demander", "Ask me"}}};
@@ -368,16 +384,41 @@ const OptionSpec kOptions[] = {
      kWithPanel,
      kNativeComing,
      kPortComing},
+    {"display.settings_page",
+     Section::graphics,
+     {"Réglages graphiques en jeu (F10)", "In-game graphics settings (F10)"},
+     {"F10, ou les deux sticks enfoncés, ouvre une page au-dessus du jeu : "
+      "chaque choix s'applique aussitôt et reste pour les parties suivantes.",
+      "F10, or both sticks pressed in, opens a page over the game: each choice "
+      "applies at once and stays for the next sessions."},
+     kOnOff,
+     "on",
+     kWithSettingsPage,
+     kNativeComing,
+     kPortComing},
     {"display.direct",
      Section::graphics,
      {"Rendu D3D12 direct (essai)", "Direct D3D12 rendering (trial)"},
-     {"Exploite mieux le processeur. Prépare les programmes localement ; en "
-      "cas d'échec, le rendu habituel reste actif.",
-      "Makes better use of the processor. Prepares shaders locally; keeps the "
-      "usual renderer if that fails."},
-     kOnOff,
-     "off",
+     {"Exploite mieux le processeur. « Automatique » l'essaie, et revient "
+      "seul au rendu habituel après un problème.",
+      "Makes better use of the processor. “Automatic” tries it, and goes back "
+      "to the usual renderer by itself after a problem."},
+     kDirect,
+     "auto",
      {Availability::needs_capability, kNextPlayer, "direct-cache"},
+     kNativeComing,
+     kPortComing},
+    {"display.render_scale",
+     Section::graphics,
+     {"Échelle de rendu", "Render scale"},
+     {"Au prochain lancement, le rendu direct peut lisser les contours. "
+      "Une valeur plus élevée demande plus de mémoire et de puissance "
+      "graphique.",
+      "At next launch, direct rendering can smooth edges. Higher values "
+      "require more graphics memory and processing power."},
+     kRenderScale,
+     "100",
+     {Availability::needs_capability, kNextPlayer, "render-scale"},
      kNativeComing,
      kPortComing},
     {"display.hdr_output",
@@ -413,10 +454,10 @@ const OptionSpec kOptions[] = {
     {"gameplay.native",
      Section::gameplay,
      {"Version 64 bits (essai)", "64-bit version (trial)"},
-     {"Conduite libre sur une copie de profil. Aucun enregistrement. "
-      "Les réglages du jeu d'origine ne sont pas appliqués.",
-      "Free drive with a profile copy. No saving. Original game settings "
-      "do not apply."},
+     {"Votre partie et votre garage sont sauvegardés séparément. Le mode plein "
+      "écran utilise une fenêtre sans bordure.",
+      "Your progress and garage are saved separately. Full screen uses a "
+      "borderless window."},
      kOnOff,
      "off",
      {Availability::needs_capability, kNextPlayer, "native-client"},
@@ -453,15 +494,26 @@ const OptionSpec kOptions[] = {
      kRetailComing,
      kNativeComing,
      kNotApplicable},
+    {"gameplay.native_sound",
+     Section::gameplay,
+     {"Son en 64 bits", "64-bit sound"},
+     {"Son du moteur et des menus.", "Engine and menu sounds."},
+     kOnOff,
+     "on",
+     {Availability::needs_capability, kNextPlayer, "native-client"},
+     kAvailable,
+     kPortComing,
+     true},
     {"gameplay.language",
      Section::gameplay,
      {"Langue du jeu", "Game language"},
-     {"Par défaut, la première de vos langues préférées de Windows que votre "
-      "copie du jeu contient. S'applique sûrement à un nouveau profil ; sur "
-      "un profil déjà créé, pas encore garanti avec le jeu PC 1.66 A.",
-      "By default, the first of your preferred Windows languages that your "
-      "copy of the game holds. Reliably applies to a new profile; on a "
-      "profile already made, not yet guaranteed with the PC 1.66 A game."},
+     {"Gardez la langue du profil ou choisissez celle à demander au "
+      "chargement. "
+      "Le jeu peut enregistrer ce choix dans la copie du profil. Un profil "
+      "neuf utilise par défaut une langue de Windows disponible dans le jeu.",
+      "Keep the profile language or request a language on load. The game "
+      "may save this choice in the profile copy. New profiles default to "
+      "a Windows language available in the game."},
      kGameLanguage,
      "us",
      kWithLanguage,
@@ -490,6 +542,17 @@ const OptionSpec kOptions[] = {
      false,
      true},
     // Controls.
+    {"controls.native_pad",
+     Section::controls,
+     {"Manette en 64 bits", "64-bit controller"},
+     {"Désactivez la manette pour jouer au clavier.",
+      "Turn off the controller to play with the keyboard."},
+     kOnOff,
+     "on",
+     {Availability::needs_capability, kNextPlayer, "native-client"},
+     kAvailable,
+     kPortComing,
+     true},
     {"controls.gamepad",
      Section::controls,
      {"Manette", "Controller"},
@@ -537,32 +600,30 @@ const OptionSpec kOptions[] = {
      kPortComing},
     {"controls.dead_zone_left",
      Section::controls,
-     {"Zone morte du stick gauche", "Left stick dead zone"},
-     {"Pour un stick qui bouge tout seul. Aucune par défaut.",
-      "For a stick that drifts. None by default."},
+     {"Zone morte direction (64 bits)", "Steering dead zone (64-bit)"},
+     {"Pour un stick qui bouge tout seul.", "For a stick that drifts."},
      kDeadZone,
-     "0",
-     kRetailComing,
-     kNativeComing,
-     kPortComing},
+     "10",
+     {Availability::needs_capability, kNextPlayer, "native-client"},
+     kAvailable,
+     kPortComing,
+     true},
     {"controls.dead_zone_right",
      Section::controls,
-     {"Zone morte du stick droit", "Right stick dead zone"},
-     {"Pour un stick qui bouge tout seul. Aucune par défaut.",
-      "For a stick that drifts. None by default."},
+     {"Zone morte caméra (64 bits)", "Look dead zone (64-bit)"},
+     {"Pour un stick qui bouge tout seul.", "For a stick that drifts."},
      kDeadZone,
-     "0",
-     kRetailComing,
-     kNativeComing,
-     kPortComing},
+     "20",
+     {Availability::needs_capability, kNextPlayer, "native-client"},
+     kAvailable,
+     kPortComing,
+     true},
     // Launcher preferences.
     {"launcher.language",
      Section::preferences,
      {"Langue du lanceur", "Launcher language"},
-     {"Automatique : la première de vos langues préférées de Windows que le "
-      "lanceur connaît (français ou anglais), sinon la langue d'affichage.",
-      "Automatic: the first of your preferred Windows languages the launcher "
-      "knows (French or English), else the display language."},
+     {"Première langue de Windows disponible dans le lanceur, sinon anglais.",
+      "First supported Windows language, otherwise English."},
      kLauncherLanguage,
      "auto",
      kAvailable,
@@ -706,6 +767,8 @@ std::vector<Choice> choices_of(const OptionSpec& option,
     std::vector<Choice> offered;
     if (!option.runtime_choices) {
         offered.assign(option.choices.begin(), option.choices.end());
+        if (option.id == "display.direct" && !capabilities.has("direct-auto"))
+            std::erase_if(offered, [](Choice c) { return c.value == "auto"; });
         return offered;
     }
     const auto* found = found_choices(option, capabilities);
@@ -715,15 +778,20 @@ std::vector<Choice> choices_of(const OptionSpec& option,
         offered.push_back({option.default_value, option.unknown_value});
         return offered;
     }
+    if (option.id == "gameplay.language" &&
+        capabilities.has("profile-language"))
+        offered.push_back(
+            {"profile", {"Langue du profil", "Profile language"}});
     for (const auto& choice : *found)
         offered.push_back({choice.value, {choice.fr, choice.en}});
     return offered;
 }
 
-std::string effective_value(const OptionSpec& option,
+namespace {
+std::string selected_choice(const OptionSpec& option,
                             const OptionValues& values,
-                            const Capabilities& capabilities) {
-    const auto offered = choices_of(option, capabilities);
+                            const Capabilities& capabilities,
+                            std::span<const Choice> offered) {
     const auto among = [&](std::string_view value) {
         return std::any_of(
             offered.begin(), offered.end(),
@@ -733,12 +801,22 @@ std::string effective_value(const OptionSpec& option,
     // the default found on this computer.
     if (const auto stored = values.stored(option); stored && among(*stored))
         return std::string(*stored);
+    if (option.id == "gameplay.language" && among("profile"))
+        return "profile";
     if (const auto found = capabilities.defaults.find(option.id);
         found != capabilities.defaults.end() && among(found->second))
         return found->second;
     if (among(option.default_value) || offered.empty())
         return std::string(option.default_value);
     return std::string(offered.front().value);
+}
+} // namespace
+
+std::string effective_value(const OptionSpec& option,
+                            const OptionValues& values,
+                            const Capabilities& capabilities) {
+    const auto offered = choices_of(option, capabilities);
+    return selected_choice(option, values, capabilities, offered);
 }
 
 OptionState option_state(const OptionSpec& option, Target target,
@@ -768,6 +846,14 @@ OptionState option_state(const OptionSpec& option, Target target,
     auto state = option_state(option, target, capabilities);
     if (!state.enabled)
         return state;
+    if (option.id == "display.render_scale") {
+        const auto* direct = find_option("display.direct");
+        if (!direct || !option_state(*direct, target, capabilities).enabled ||
+            effective_value(*direct, values, capabilities) == "off")
+            return {false,
+                    {"Activez le rendu direct ou automatique.",
+                     "Select direct or automatic rendering."}};
+    }
     const auto* preset = find_option("graphics.preset");
     if (preset != nullptr && values.value(*preset) == "game-defaults" &&
         std::find(std::begin(kUnderPreset), std::end(kUnderPreset),
@@ -849,6 +935,28 @@ bool OptionValues::set(std::string_view id, std::string_view value) {
     return true;
 }
 
+std::size_t OptionValues::take_game_choices(std::string_view text) {
+    // Written by the mod, in the folder of the player: only what its page
+    // can change is taken.
+    constexpr std::string_view known[] = {
+        "graphics.view_distance", "graphics.anisotropy", "display.frame_cap",
+        "display.performance_panel"};
+    std::size_t taken = 0;
+    while (!text.empty()) {
+        const auto end = text.find('\n');
+        const auto line = text.substr(0, end);
+        text = end == std::string_view::npos ? std::string_view{}
+                                             : text.substr(end + 1);
+        const auto sign = line.find('=');
+        if (sign == std::string_view::npos ||
+            std::ranges::find(known, line.substr(0, sign)) == std::end(known))
+            continue;
+        if (set(line.substr(0, sign), line.substr(sign + 1)))
+            ++taken;
+    }
+    return taken;
+}
+
 namespace {
 
 // "<width>x<height>" within the sizes the player mode accepts.
@@ -897,9 +1005,24 @@ std::vector<ResolvedOption> resolve_for(Target target,
                 return {{option.id, std::move(value)}};
             continue;
         }
-        if (option.id == "display.direct" && value != "on")
+        if (option.id == "display.render_scale" && value == "100")
             continue;
-        resolved.push_back({option.id, std::move(value)});
+        if (option.id == "display.direct" && value == "off")
+            continue;
+        // Keep the existing default for an empty profile. It must not
+        // override a saved language, even when it happens to be the same
+        // as a previous explicit choice. Never send "profile" as a code.
+        const bool language = option.id == "gameplay.language" &&
+                              capabilities.has("profile-language");
+        const bool explicit_language = language && value != "profile";
+        if (language && !explicit_language) {
+            const auto offered = choices_of(option, capabilities);
+            if (offered.size() < 2 || offered.front().value != "profile")
+                continue;
+            value = selected_choice(option, values, capabilities,
+                                    std::span(offered).subspan(1));
+        }
+        resolved.push_back({option.id, std::move(value), explicit_language});
     }
     return resolved;
 }
@@ -919,6 +1042,9 @@ retained_options(Target target, const OptionValues& values,
              capabilities.has(rule.capability));
         if ((option.id == "display.direct" || option.id == "gameplay.native") &&
             values.value(option) == "off")
+            continue;
+        if (option.id == "display.render_scale" &&
+            values.value(option) == "100")
             continue;
         if (reachable && std::none_of(passed.begin(), passed.end(),
                                       [&](const ResolvedOption& resolved) {
@@ -956,9 +1082,12 @@ target_options_text(Target target, std::span<const ResolvedOption> options,
         text += json::quote(options[i].value);
     }
     text += options.empty() ? "}" : "\n  }";
+    if (std::any_of(options.begin(), options.end(), [](const auto& option) {
+            return option.id == "gameplay.language" && option.profile_language;
+        }))
+        text += ",\n  \"profile_language\": true";
     if (changed) {
-        // Changes since the last successful launch: when the game copy is
-        // already made, the player applies only these.
+        // Language intent is independent of changes since the last launch.
         text += ",\n  \"changed\": [";
         for (std::size_t i = 0; i < changed->size(); ++i) {
             text += i == 0 ? "" : ", ";

@@ -50,7 +50,8 @@ bool load(HDC dc, char32_t letter, Glyph& glyph) {
 } // namespace
 
 bool load_fonts(double scale, Fonts& fonts) {
-    std::u32string letters = U"\u02BB\u00B7\u00D7éèàêçœùôîûÉÈÀÊŒ";
+    std::u32string letters =
+        U"\u02BB\u00B7\u00D7\u00AB\u00BB\u2039\u203AéèàêçœùôîûÉÈÀÊŒ";
     for (char32_t letter = U' '; letter <= U'~'; ++letter)
         letters += letter;
     const Screen screen;

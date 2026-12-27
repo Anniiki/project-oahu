@@ -27,6 +27,43 @@ struct Seen {
 } // namespace
 
 int main() {
+    {
+        CallQueue queue(4096, nullptr);
+        unsigned seen = 0;
+        for (unsigned i = 0; i < 8192; ++i) {
+            auto* p = queue.push(
+                [&](void*, std::byte* input) {
+                    unsigned value;
+                    std::memcpy(&value, input, sizeof(value));
+                    if (value == seen)
+                        ++seen;
+                },
+                256);
+            auto serial = queue.calls();
+            if (queue.private_tail(serial))
+                std::memcpy(p, &i, sizeof(i));
+            if (i % 3 == 0)
+                queue.publish();
+            else
+                queue.push([](void*, std::byte*) {}, 0);
+            check(!queue.private_tail(serial), "closed packet stays closed");
+        }
+        (void)queue.drain();
+        check(seen == 8192 && !queue.thrown(),
+              "all packets in order across wraps");
+    }
+    {
+        CallQueue measured(64U << 10, nullptr, true);
+        check(!measured.drain() && !measured.waits().pending,
+              "an idle drain is not an actual wait");
+        for (unsigned i = 0; i < 8; ++i) {
+            measured.push([](void*, std::byte*) { Sleep(2); }, 0);
+            (void)measured.drain();
+        }
+        const auto waits = measured.waits();
+        check(waits.pending && waits.pending <= 8 && waits.ticks > 0,
+              "count unfinished work after publication");
+    }
     Seen seen;
     {
         CallQueue queue(64U << 10, &seen);

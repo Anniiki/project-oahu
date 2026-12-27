@@ -339,6 +339,15 @@ void keys() {
         }
     }
     check(all_differ, "each of 24 key edits changes the name");
+    base.pixel.variant = core::ProgramVariant::alpha;
+    const auto ordinary = core::pso_name(base);
+    base.pixel.variant = core::ProgramVariant::alpha_samples;
+    const auto sampled = core::decode_pso_key(core::encode_pso_key(base));
+    check(sampled &&
+              sampled->pixel.variant == core::ProgramVariant::alpha_samples &&
+              core::pso_name(*sampled) != ordinary &&
+              core::pso_name(*sampled) != name,
+          "sampled alpha has its own pipeline identity");
 }
 
 void key_list() {

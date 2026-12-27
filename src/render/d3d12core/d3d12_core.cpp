@@ -243,6 +243,17 @@ CoreDevice::create(const DeviceOptions& options) {
     return core;
 }
 
+std::optional<std::uint64_t> CoreDevice::local_headroom() const {
+    ComPtr<IDXGIAdapter3> adapter;
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    if (FAILED(adapter_object_.As(&adapter)) ||
+        FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                                             &info)))
+        return std::nullopt;
+    return info.CurrentUsage < info.Budget ? info.Budget - info.CurrentUsage
+                                           : 0;
+}
+
 CoreDevice::~CoreDevice() {
     if (queue_ && fence_ && last_signal_ > fence_->GetCompletedValue()) {
         (void)wait(last_signal_, 5000);
@@ -337,14 +348,19 @@ CoreResult<void> CoreDevice::wait(std::uint64_t value, DWORD milliseconds) {
     if (FAILED(hr)) {
         return std::unexpected(fail(hr, "SetEventOnCompletion"));
     }
+    LARGE_INTEGER before{}, wake{};
+    QueryPerformanceCounter(&before);
     const DWORD result = WaitForSingleObject(event_, milliseconds);
+    const DWORD error_code = result == WAIT_FAILED ? GetLastError() : 0;
+    QueryPerformanceCounter(&wake);
+    wait_ticks_ += wake.QuadPart - before.QuadPart;
     if (result == WAIT_TIMEOUT) {
         return std::unexpected(
             fail(HRESULT_FROM_WIN32(WAIT_TIMEOUT), "fence wait timed out"));
     }
     if (result != WAIT_OBJECT_0) {
         return std::unexpected(
-            fail(HRESULT_FROM_WIN32(GetLastError()), "WaitForSingleObject"));
+            fail(HRESULT_FROM_WIN32(error_code), "WaitForSingleObject"));
     }
     hr = device_->GetDeviceRemovedReason();
     if (FAILED(hr)) {

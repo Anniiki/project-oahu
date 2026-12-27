@@ -10,6 +10,8 @@ namespace tdur::launcher {
 namespace {
 
 constexpr Text kPlay{"Jouer", "Play"};
+constexpr Text kPlayNative{"Jouer en 64 bits", "Play in 64-bit"};
+constexpr Text kProgram{"Jouer avec", "Play with"};
 constexpr Text kCheck{"Rechercher les mises à jour", "Check for updates"};
 constexpr Text kUpdate{"Mettre à jour", "Update"};
 constexpr Text kUpdating{"Mise à jour en cours", "Update in progress"};
@@ -26,6 +28,10 @@ constexpr Text kNoWheel{
     "No wheel found. Plug it into the PC and the mains, in PC mode if it has a "
     "switch: it will appear here."};
 constexpr Text kWheelStart{"Régler mon volant", "Set up my wheel"};
+constexpr Text kWheelSuggest{"Utiliser l’axe X centré, puis régler les pédales",
+                             "Use centred X steering, then set up pedals"};
+constexpr Text kWheelManual{"Mon seul appareil XInput est un volant. Le régler",
+                            "My only XInput device is a wheel. Set it up"};
 constexpr Text kWheelAgain{"Refaire le réglage", "Redo the setup"};
 constexpr Text kWheelForget{"Oublier ce réglage", "Forget this setup"};
 struct WheelForce {
@@ -54,9 +60,11 @@ constexpr std::size_t kLogStep = 3;
 constexpr Text kTestReport{"Créer un rapport de test", "Create a test report"};
 constexpr Text kNews{"Nouveautés de la version", "What is new in this version"};
 constexpr Text kAbout{
-    "Projet Oʻahu : reconstruction indépendante de Test Drive Unlimited. Votre "
+    "Project Oʻahu : reconstruction indépendante de Test Drive Unlimited. "
+    "Votre "
     "propre copie du jeu est utilisée ; aucune donnée du jeu n'est fournie.",
-    "Projet Oʻahu: an independent reconstruction of Test Drive Unlimited. Your "
+    "Project Oʻahu: an independent reconstruction of Test Drive Unlimited. "
+    "Your "
     "own copy of the game is used; no game data is provided."};
 
 constexpr Text kCommunity{"Rejoindre le Discord du projet",
@@ -65,21 +73,21 @@ constexpr Text kSourceCode{"Voir le projet sur GitHub",
                            "See the project on GitHub"};
 
 constexpr Text kUninstallExplained{
-    "Projet Oʻahu, sa copie du jeu, ses raccourcis et son entrée dans Windows "
+    "Project Oʻahu, sa copie du jeu, ses raccourcis et son entrée dans Windows "
     "seront supprimés. La désinstallation ne touche ni votre jeu d'origine "
     "ni vos sauvegardes d'origine.",
-    "Projet Oʻahu, its game copy, its shortcuts and its Windows entry will be "
+    "Project Oʻahu, its game copy, its shortcuts and its Windows entry will be "
     "removed. The uninstallation touches neither your original game nor your "
     "original saves."};
 constexpr Text kProgressKept{
-    "Progression faite avec Projet Oʻahu : gardée. Choisir pour la supprimer.",
-    "Progress made with Projet Oʻahu: kept. Select to remove it."};
+    "Progression faite avec Project Oʻahu : gardée. Choisir pour la supprimer.",
+    "Progress made with Project Oʻahu: kept. Select to remove it."};
 constexpr Text kProgressRemoved{
-    "Progression faite avec Projet Oʻahu : supprimée. Choisir pour la "
+    "Progression faite avec Project Oʻahu : supprimée. Choisir pour la "
     "garder.",
-    "Progress made with Projet Oʻahu: removed. Select to keep it."};
-constexpr Text kUninstallButton{"Désinstaller Projet Oʻahu",
-                                "Uninstall Projet Oʻahu"};
+    "Progress made with Project Oʻahu: removed. Select to keep it."};
+constexpr Text kUninstallButton{"Désinstaller Project Oʻahu",
+                                "Uninstall Project Oʻahu"};
 constexpr Text kCancel{"Annuler", "Cancel"};
 constexpr Text kClose{"Fermer", "Close"};
 constexpr Text kUninstalling{
@@ -179,6 +187,11 @@ Effect activate_row(UiState& state, const Row& row, OptionValues& values,
             return {};
         return {EffectKind::check_updates, {}, {}};
     case RowKind::option:
+        if (!state.game_running && row.option->id == "display.direct" &&
+            option_state(*row.option, state.target, capabilities, values)
+                .enabled &&
+            effective_value(*row.option, values, capabilities) == "auto")
+            return {EffectKind::option_changed, row.option->id, "auto"};
         return change_option(state, *row.option, 1, true, values, capabilities);
     case RowKind::open_logs:
         return {EffectKind::open_logs, {}, {}};
@@ -200,6 +213,12 @@ Effect activate_row(UiState& state, const Row& row, OptionValues& values,
         return {EffectKind::share_game, {}, {}};
     case RowKind::log_folder:
         return {EffectKind::open_game_folder, {}, {}};
+    case RowKind::wheel_suggest:
+        return row.enabled ? Effect{EffectKind::suggest_wheel, {}, {}}
+                           : Effect{};
+    case RowKind::wheel_manual:
+        return row.enabled ? Effect{EffectKind::manual_wheel, {}, {}}
+                           : Effect{};
     case RowKind::wheel_start:
         if (!row.enabled)
             return {};
@@ -233,6 +252,11 @@ Effect activate_row(UiState& state, const Row& row, OptionValues& values,
         return {EffectKind::stop_wheel, {}, {}};
     case RowKind::test_report:
         return {EffectKind::make_test_report, {}, {}};
+    case RowKind::install_disc:
+        if (row.enabled && state.can_install_disc && !state.game_running &&
+            !state.preparing)
+            return {EffectKind::install_disc, {}, {}};
+        return {};
     case RowKind::game_folder:
         // Never while a game runs from it.
         if (!state.game_running)
@@ -335,6 +359,10 @@ std::vector<Row> rows_of(const UiState& state) {
                 rows.push_back({RowKind::text, nullptr, state.trial_welcome});
             return rows;
         }
+        // Under Play, at the left of the updates.
+        if (state.native_offered)
+            rows.push_back({RowKind::option, find_option("gameplay.native"),
+                            kProgram, !state.game_running});
         const auto phase = state.update.phase;
         const bool busy = phase == UpdatePhase::checking ||
                           phase == UpdatePhase::downloading ||
@@ -374,11 +402,18 @@ std::vector<Row> rows_of(const UiState& state) {
             rows.push_back({RowKind::wheel_stop, nullptr, kWheelStop});
             return rows;
         }
-        if (state.wheel_devices.empty())
-            rows.push_back({RowKind::text, nullptr, kNoWheel});
-        else
+        if (state.wheel_devices.empty()) {
+            if (!state.wheel_manual || state.wheel_ready)
+                rows.push_back({RowKind::text, nullptr, kNoWheel});
+        } else
             rows.push_back({RowKind::wheel_start, nullptr,
                             state.wheel_ready ? kWheelAgain : kWheelStart,
+                            !state.game_running});
+        if (!state.wheel_ready && state.wheel_suggest)
+            rows.push_back({RowKind::wheel_suggest, nullptr, kWheelSuggest,
+                            !state.game_running});
+        if (!state.wheel_ready && state.wheel_manual)
+            rows.push_back({RowKind::wheel_manual, nullptr, kWheelManual,
                             !state.game_running});
         if (state.wheel_ready) {
             const auto* shown = &kWheelForces[0];
@@ -447,6 +482,16 @@ std::vector<Row> rows_of(const UiState& state) {
             {RowKind::test_report, nullptr,
              state.test_report.fr.empty() ? kTestReport : state.test_report});
     }
+    if (state.page == Page::gameplay && state.can_install_disc &&
+        !state.trials && state.target == Target::retail_166a)
+        rows.push_back({RowKind::install_disc,
+                        nullptr,
+                        {"Installer le jeu depuis ma copie",
+                         "Install the game from my copy"},
+                        !state.game_running && !state.preparing &&
+                            state.update.phase != UpdatePhase::checking &&
+                            state.update.phase != UpdatePhase::downloading &&
+                            state.update.phase != UpdatePhase::applied});
     // The game folder, where its languages are read.
     if (state.page == Page::gameplay && !state.game_folder.fr.empty())
         rows.push_back({RowKind::game_folder, nullptr, state.game_folder,
@@ -622,60 +667,49 @@ Effect step_option(UiState& state, int direction, OptionValues& values,
 }
 
 std::string update_line(const UiState& state) {
-    const bool fr = state.language == Language::french;
+    const auto locale = state.language;
     const auto& update = state.update;
     switch (update.phase) {
     case UpdatePhase::idle:
-        return "Version " + update.installed;
+        return local_format(locale, "Version {}", update.installed);
     case UpdatePhase::checking:
-        return fr ? "Recherche des mises à jour" : "Checking for updates";
+        return std::string(translated(locale, "Checking for updates"));
     case UpdatePhase::up_to_date:
-        return fr ? "Version " + update.installed + ", à jour"
-                  : "Version " + update.installed + ", up to date";
+        return local_format(locale, "Version {}, up to date", update.installed);
     case UpdatePhase::available:
-        return fr ? "Version " + update.available + " disponible"
-                  : "Version " + update.available + " available";
+        return local_format(locale, "Version {} available", update.available);
     case UpdatePhase::downloading: {
         if (update.total_bytes == 0)
-            return fr ? "Téléchargement de la version " + update.available
-                      : "Downloading version " + update.available;
+            return local_format(locale, "Downloading version {}",
+                                update.available);
         const auto percent =
             update.total_bytes == 0
                 ? 0
                 : static_cast<unsigned>(std::min<std::uint64_t>(
                       100, update.done_bytes * 100 / update.total_bytes));
-        return fr ? std::format("Téléchargement de la version {} : {} %",
-                                update.available, percent)
-                  : std::format("Downloading version {}: {}%", update.available,
-                                percent);
+        return local_format(locale, "Downloading version {}: {}%",
+                            update.available, percent);
     }
     case UpdatePhase::applied:
-        return fr ? "Version " + update.available +
-                        " installée, redémarrage du lanceur"
-                  : "Version " + update.available +
-                        " installed, restarting the launcher";
+        return local_format(locale,
+                            "Version {} installed, restarting the launcher",
+                            update.available);
     case UpdatePhase::offline:
-        return fr ? "Hors ligne : version " + update.installed
-                  : "Offline: version " + update.installed;
+        return local_format(locale, "Offline: version {}", update.installed);
     case UpdatePhase::refused:
-        return fr ? "Mise à jour refusée par la vérification : version " +
-                        update.installed + " gardée"
-                  : "Update refused by verification: version " +
-                        update.installed + " kept";
+        return local_format(locale,
+                            "Update refused by verification: version {} kept",
+                            update.installed);
     case UpdatePhase::failed:
-        return fr ? "Mise à jour impossible : version " + update.installed +
-                        " gardée"
-                  : "Update failed: version " + update.installed + " kept";
+        return local_format(locale, "Update failed: version {} kept",
+                            update.installed);
     case UpdatePhase::cancelled:
-        return fr ? "Mise à jour interrompue : version " + update.installed +
-                        " gardée"
-                  : "Update interrupted: version " + update.installed + " kept";
+        return local_format(locale, "Update interrupted: version {} kept",
+                            update.installed);
     case UpdatePhase::rolled_back:
-        return fr ? "La mise à jour " + update.available +
-                        " n'a pas démarré : version " + update.installed +
-                        " rétablie"
-                  : "Update " + update.available + " did not start: version " +
-                        update.installed + " restored";
+        return local_format(locale,
+                            "Update {} did not start: version {} restored",
+                            update.available, update.installed);
     }
     return {};
 }
@@ -700,7 +734,7 @@ Text session_text(std::string_view result, std::string_view code) {
     return {"Dernière session : interrompue.", "Last session: interrupted."};
 }
 
-std::string player_refusal_en(std::string_view code) {
+std::string player_refusal_en(std::string_view code, Language locale) {
     std::string_view reason = "Check the launcher logs for details.";
     if (code == "player-missing")
         reason = "The player app is missing.";
@@ -730,8 +764,7 @@ std::string player_refusal_en(std::string_view code) {
     else if (code == "native-profile")
         reason = "The 64-bit trial needs a profile copy with a playable car.";
     else if (code == "native-failed")
-        reason =
-            "The 64-bit trial stopped. Check the profile copy and session log.";
+        reason = "The 64-bit trial stopped. See the log of the session.";
     else if (code == "native-unavailable")
         reason = "The installed package does not include the 64-bit trial.";
     else if (code == "copy-damaged")
@@ -766,13 +799,15 @@ std::string player_refusal_en(std::string_view code) {
     else if (code == "record-invalid")
         reason =
             "Uninstall the preview, keeping your progress, then reinstall it.";
+    reason = translated(locale, reason);
     if (code.empty())
         return std::string(reason);
     return std::format("{} ({})", reason, code);
 }
 
 OwnedText session_line(std::string_view result, std::string_view code,
-                       std::string_view message, std::string_view folder) {
+                       std::string_view message, std::string_view folder,
+                       Language locale) {
     OwnedText line;
     if (result == "refused" && code != "startup-failed" &&
         code != "no-launcher-report") {
@@ -780,29 +815,32 @@ OwnedText session_line(std::string_view result, std::string_view code,
         line.fr = message.empty()
                       ? std::format("Dernière session refusée ({}).", code)
                       : std::format("Dernière session refusée : {}", message);
-        line.en = "Last session refused. " + player_refusal_en(code);
+        line.en = std::string(translated(locale, "Last session refused.")) +
+                  " " + player_refusal_en(code, locale);
     } else {
         const Text fixed = session_text(result, code);
         line.fr = fixed.fr;
-        line.en = fixed.en;
+        line.en = translated(locale, fixed.en);
     }
     // An unusual end: where the player mode keeps the record of the session.
     if (result != "ok" && result != "cancelled" && !folder.empty()) {
         line.fr += std::format(" Dossier : {}", folder);
-        line.en += std::format(" Folder: {}", folder);
+        line.en += std::format(" {}: {}", translated(locale, "Folder"), folder);
     }
     return line;
 }
 
 OwnedText trial_session_line(std::string_view result, std::string_view code,
-                             std::string_view message) {
+                             std::string_view message, Language locale) {
     OwnedText line;
     if (code == "trial-refused") {
         line.fr = message.empty()
                       ? std::string("Le dernier essai n'a pas pu démarrer.")
                       : std::format("Le dernier essai n'a pas pu démarrer : {}",
                                     message);
-        line.en = "The last trial could not start. " + player_refusal_en(code);
+        line.en =
+            std::string(translated(locale, "The last trial could not start.")) +
+            " " + player_refusal_en(code, locale);
         return line;
     }
     line.fr = message.empty() ? std::string(session_text(result, code).fr)
@@ -811,11 +849,12 @@ OwnedText trial_session_line(std::string_view result, std::string_view code,
               : result == "alarm"   ? "Last trial: done, points to examine."
               : result == "refused" ? "Last trial: the game did not start."
                                     : "Last trial: stopped without a result.";
+    line.en = translated(locale, line.en);
     return line;
 }
 
 OwnedText uninstall_result_text(const UninstallOutcome& outcome,
-                                std::string_view root) {
+                                std::string_view root, Language locale) {
     OwnedText text;
     const auto& stage = outcome.stage;
     const auto& code = outcome.code;
@@ -827,61 +866,69 @@ OwnedText uninstall_result_text(const UninstallOutcome& outcome,
         "original saves.";
     // By hand: the folder goes, its profile aside when the player keeps it.
     const std::string by_hand = std::format(
-        "Pour finir à la main, fermez Projet Oʻahu, puis supprimez le dossier "
+        "Pour finir à la main, fermez Project Oʻahu, puis supprimez le dossier "
         "{} ; gardez son dossier joueur si vous voulez garder votre "
         "progression.",
         root);
-    const std::string by_hand_en = std::format(
-        "To finish by hand, close Projet Oʻahu, then delete the folder {}; "
+    const std::string by_hand_en = local_format(
+        locale,
+        "To finish by hand, close Project Oʻahu, then delete the folder {}; "
         "keep its joueur folder to keep your progress.",
         root);
     if (outcome.ok) {
-        text.fr = "Projet Oʻahu est désinstallé.";
-        text.en = "Projet Oʻahu is uninstalled.";
+        text.fr = "Project Oʻahu est désinstallé.";
+        text.en = translated(locale, "Project Oʻahu is uninstalled.");
         if (outcome.progress_kept) {
             text.fr += std::format(
                 " Votre progression est gardée dans {}\\joueur.", root);
-            text.en +=
-                std::format(" Your progress is kept in {}\\joueur.", root);
+            text.en += local_format(
+                locale, " Your progress is kept in {}\\joueur.", root);
         }
         text.fr += kNeverTouched;
-        text.en += kNeverTouchedEn;
+        text.en += translated(locale, kNeverTouchedEn);
     } else if (stage == "launcher") {
         // The player's part is gone; some of the launcher's is left: named,
         // a kept profile never among them.
         std::string left;
         for (const auto& item : outcome.left)
             left += (left.empty() ? "" : ", ") + item;
-        text.fr = std::format("Projet Oʻahu est presque désinstallé : "
+        text.fr = std::format("Project Oʻahu est presque désinstallé : "
                               "supprimez à la main, dans {}, ce qui reste "
                               "({}).",
                               root, left);
-        text.en = std::format("Projet Oʻahu is almost uninstalled: delete by "
+        text.en = local_format(locale,
+                               "Project Oʻahu is almost uninstalled: delete by "
                               "hand what is left in {} ({}).",
                               root, left);
         if (outcome.progress_kept) {
             text.fr += " Gardez le dossier joueur : c'est votre progression.";
-            text.en += " Keep the joueur folder: it holds your progress.";
+            text.en += translated(
+                locale, " Keep the joueur folder: it holds your progress.");
         }
     } else if (code == "game-running") {
         text.fr = "Le jeu tourne : fermez-le, puis relancez la désinstallation "
                   "depuis les Applications de Windows. Rien n'a été retiré.";
-        text.en = "The game is running: close it, then start the "
+        text.en = translated(
+            locale,
+            "The game is running: close it, then start the "
                   "uninstallation again from the Apps of Windows. Nothing was "
-                  "removed.";
+            "removed.");
     } else if (code == "launcher-open") {
-        text.fr = "Projet Oʻahu est ouvert : fermez sa fenêtre, puis relancez "
+        text.fr = "Project Oʻahu est ouvert : fermez sa fenêtre, puis relancez "
                   "la désinstallation. Rien n'a été retiré.";
-        text.en = "Projet Oʻahu is open: close its window, then start the "
-                  "uninstallation again. Nothing was removed.";
+        text.en = translated(
+            locale, "Project Oʻahu is open: close its window, then start the "
+                    "uninstallation again. Nothing was removed.");
     } else if (stage == "busy") {
         // Locked, a program of the root running, or its programs held.
-        text.fr = "Un programme de Projet Oʻahu tourne encore : fermez-le, "
+        text.fr = "Un programme de Project Oʻahu tourne encore : fermez-le, "
                   "puis relancez la désinstallation depuis les Applications de "
                   "Windows. Rien n'a été retiré.";
-        text.en = "A program of Projet Oʻahu still runs: close it, then start "
+        text.en = translated(
+            locale,
+            "A program of Project Oʻahu still runs: close it, then start "
                   "the uninstallation again from the Apps of Windows. Nothing "
-                  "was removed.";
+            "was removed.");
     } else if (stage == "player" &&
                (code == "player-missing" || code == "player-not-started" ||
                 code == "player-no-report")) {
@@ -892,7 +939,8 @@ OwnedText uninstall_result_text(const UninstallOutcome& outcome,
                               "retiré. ",
                               code) +
                   by_hand;
-        text.en = std::format("The player mode of this version cannot remove "
+        text.en = local_format(locale,
+                               "The player mode of this version cannot remove "
                               "the game copy ({}): nothing was removed. ",
                               code) +
                   by_hand_en;
@@ -904,7 +952,8 @@ OwnedText uninstall_result_text(const UninstallOutcome& outcome,
                               "retiré. Relancez la désinstallation depuis les "
                               "Applications de Windows.",
                               why);
-        text.en = std::format("The player mode did not remove its files ({}): "
+        text.en = local_format(locale,
+                               "The player mode did not remove its files ({}): "
                               "nothing the launcher placed is removed. Start "
                               "the uninstallation again from the Apps of "
                               "Windows.",
@@ -912,11 +961,12 @@ OwnedText uninstall_result_text(const UninstallOutcome& outcome,
     } else if (code == "not-private") {
         text.fr =
             std::format("D'autres comptes de ce PC peuvent modifier {} : "
-                        "Projet Oʻahu n'y lance rien et n'a rien retiré. ",
+                        "Project Oʻahu n'y lance rien et n'a rien retiré. ",
                         root) +
             by_hand;
-        text.en = std::format("Other accounts of this PC can change {}: "
-                              "Projet Oʻahu starts nothing there and removed "
+        text.en = local_format(locale,
+                               "Other accounts of this PC can change {}: "
+                              "Project Oʻahu starts nothing there and removed "
                               "nothing. ",
                               root) +
                   by_hand_en;
@@ -925,7 +975,8 @@ OwnedText uninstall_result_text(const UninstallOutcome& outcome,
         text.fr = std::format("La désinstallation n'a rien retiré ({}). "
                               "Relancez-la depuis les Applications de Windows.",
                               code);
-        text.en = std::format("The uninstallation removed nothing ({}). Start "
+        text.en = local_format(locale,
+                               "The uninstallation removed nothing ({}). Start "
                               "it again from the Apps of Windows.",
                               code);
     }
@@ -976,29 +1027,9 @@ Text play_label(const UiState& state) {
         (state.update.phase == UpdatePhase::downloading ||
          state.update.phase == UpdatePhase::checking))
         return {"Mise à jour, puis lancement", "Updating, then playing"};
+    if (state.play_available && state.native_offered && state.native_chosen)
+        return kPlayNative;
     return kPlay;
-}
-
-Language choose_language(std::string_view preference,
-                         const std::vector<std::string>& preferred) {
-    if (preference == "fr")
-        return Language::french;
-    if (preference == "en")
-        return Language::english;
-    // The first language of the list the launcher knows decides: French or
-    // English, in the user's order.
-    const auto is = [](std::string_view tag, char a, char b) {
-        return tag.size() >= 2 && (tag[0] == a || tag[0] == a - 32) &&
-               (tag[1] == b || tag[1] == b - 32) &&
-               (tag.size() == 2 || tag[2] == '-');
-    };
-    for (const auto& tag : preferred) {
-        if (is(tag, 'f', 'r'))
-            return Language::french;
-        if (is(tag, 'e', 'n'))
-            return Language::english;
-    }
-    return Language::english;
 }
 
 } // namespace tdur::launcher

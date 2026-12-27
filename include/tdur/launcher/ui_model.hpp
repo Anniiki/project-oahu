@@ -47,11 +47,14 @@ enum class RowKind {
     log_text,    // the log itself, scrolled with up and down
     test_report, // preferences page: the playtester's report, made now
     wheel_start,  // wheel page: opens the assistant
+    wheel_suggest,
+    wheel_manual,
     wheel_forget, // wheel page: forgets the setup
     wheel_force,  // wheel page: the strength of the forces, step by step
     wheel_skip,   // assistant: leaves this control out
     wheel_back,   // assistant: asks the control before again
     wheel_stop,   // assistant: closes it, nothing kept
+    install_disc,
     game_folder, // gameplay page: the game folder, chosen again on activation
     text,
     purge_progress, // uninstall page: keep or remove the progress
@@ -110,13 +113,18 @@ struct UiState {
     bool game_running = false;
     // The player mode has not prepared the game yet: Play prepares it.
     bool prepare_needed = false;
+    bool can_install_disc = false;
     bool preparing = false;
     bool play_available = false;
+    // The installed player brings our own 64-bit program: the home page then
+    // offers it beside the original one, and Play says which one starts.
+    bool native_offered = false;
+    bool native_chosen = false;
     Text play_reason;  // why Play is greyed
     Text last_session; // under an enabled Play
     bool ask_before_update = false;
     UpdateStatus update;
-    // The uninstall page; the progress made with Projet Oʻahu is kept
+    // The uninstall page; the progress made with Project Oʻahu is kept
     // unless the player asks for its removal.
     UninstallPhase uninstall = UninstallPhase::none;
     bool purge_progress = false;
@@ -147,6 +155,8 @@ struct UiState {
     // found, a setup kept, the assistant open and whether its step can be
     // left out.
     std::vector<std::string> wheel_devices;
+    bool wheel_suggest = false;
+    bool wheel_manual = false;
     bool wheel_ready = false;
     unsigned wheel_force = 0; // percent, of the setup kept
     bool wheel_running = false;
@@ -179,6 +189,8 @@ enum class EffectKind {
     share_game,       // test_report.hpp: the report of the open game
     open_game_folder, // the open game's folder, in Windows
     start_wheel,
+    suggest_wheel,
+    manual_wheel,
     forget_wheel,
     force_wheel, // UiState::wheel_force is the new strength
     skip_wheel,
@@ -188,6 +200,7 @@ enum class EffectKind {
     option_changed,
     quit,
     uninstall,          // the player confirmed the uninstallation
+    install_disc,
     choose_game_folder, // the player asks to choose the game folder
     open_community,     // the project's Discord, in the browser
     open_source_code,   // the project's page on GitHub, in the browser
@@ -241,25 +254,24 @@ enum class PrepareEnd {
 PrepareEnd prepare_end(std::string_view result);
 
 // Keep the report code for support, even for an unfamiliar refusal.
-std::string player_refusal_en(std::string_view code);
+std::string player_refusal_en(std::string_view code,
+                              Language locale = Language::english);
 
 // The line about the last session: a refusal gives the player's own words,
 // and an unusual end names the folder of the session (left out when empty).
 OwnedText session_line(std::string_view result, std::string_view code,
-                       std::string_view message, std::string_view folder);
+                       std::string_view message, std::string_view folder,
+                       Language locale = Language::english);
 // Optional trial page: the verdict of the last trial, in its own words.
 OwnedText trial_session_line(std::string_view result, std::string_view code,
-                             std::string_view message);
+                             std::string_view message,
+                             Language locale = Language::english);
 
 // What the uninstall page says once the removal ended: where the progress
 // stays, or why it stopped and what to do. A kept profile is never among
 // what it asks to delete by hand.
 OwnedText uninstall_result_text(const UninstallOutcome& outcome,
-                                std::string_view root);
-
-// Language from the preference, or from the user's preferred UI languages
-// (BCP 47 tags, most preferred first) when the preference is automatic.
-Language choose_language(std::string_view preference,
-                         const std::vector<std::string>& preferred);
+                                std::string_view root,
+                                Language locale = Language::english);
 
 } // namespace tdur::launcher

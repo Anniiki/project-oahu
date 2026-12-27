@@ -109,6 +109,6 @@ struct Translation {
 };
 
 [[nodiscard]] std::expected<Translation, Refusal>
-translate_to_hlsl(const Program& program);
+translate_to_hlsl(const Program& program, bool sample_inputs = false);
 
 } // namespace tdur::render::d3d9sm2

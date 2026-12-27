@@ -283,6 +283,40 @@ void test_applied_options() {
     full.choices["gameplay.language"] = {{"fr", "Français", "Français"},
                                          {"us", "English", "English"}};
     full.defaults["gameplay.language"] = "fr";
+    {
+        auto updated = full;
+        updated.names.push_back("profile-language");
+        OptionValues choices;
+        const auto session = [&](const Capabilities& caps) {
+            const auto sent = resolve_for(Target::retail_166a, choices, caps);
+            return write_target_options(Target::retail_166a, sent);
+        };
+        expect(effective_value(*language, choices, updated) == "profile" &&
+                   choices_of(*language, updated).size() == 3 &&
+                   session(updated).find("\"gameplay.language\": \"fr\"") !=
+                       std::string::npos &&
+                   session(updated).find("profile_language") ==
+                       std::string::npos,
+               "Windows default only fills an empty profile");
+        for (const auto* code : {"fr", "us"}) {
+            expect(choices.set("gameplay.language", code) &&
+                       session(updated).find("\"profile_language\": true") !=
+                           std::string::npos &&
+                       session(full).find("profile_language") ==
+                           std::string::npos,
+                   "explicit choice, including the regional default, only with "
+                   "new player");
+        }
+        for (const auto* code : {"ja", "profile"}) {
+            expect(choices.set("gameplay.language", code) &&
+                       session(updated).find("profile_language") ==
+                           std::string::npos &&
+                       session(updated).find("\"gameplay.language\": \"fr\"") !=
+                           std::string::npos,
+                   "unavailable bank or restored profile choice never forces a "
+                   "language");
+        }
+    }
     full.choices["display.resolution"] = {
         {"desktop", "Celle de l'écran", "The screen's"},
         {"1920x1080", "1920 x 1080", "1920 x 1080"}};
@@ -429,6 +463,12 @@ void test_video_options() {
                    enabled.set("gameplay.native", "on") &&
                    text(current) == ordinary,
                "native trial requires opt-in and capability");
+        expect(enabled.set("gameplay.native_sound", "off") &&
+                   enabled.set("controls.native_pad", "off") &&
+                   enabled.set("controls.dead_zone_left", "25") &&
+                   enabled.set("controls.dead_zone_right", "5") &&
+                   !enabled.set("controls.dead_zone_left", "99"),
+               "preferences of the 64-bit client");
         const auto selected = resolve_for(Target::retail_166a, enabled, trial);
         expect(selected.size() == 1 &&
                    selected.front().id == "gameplay.native" &&
@@ -437,10 +477,68 @@ void test_video_options() {
         expect(enabled.set("gameplay.native", "off") && text(trial) == ordinary,
                "retail options unchanged");
         capable.names.push_back("direct-cache");
-        expect(!active(capable), "direct disabled by default");
+        expect(!active(capable) && text(capable) == ordinary,
+               "a two-choice player keeps the usual renderer by default");
+        capable.names.push_back("direct-auto");
+        expect(text(capable).find(R"("display.direct": "auto")") !=
+                   std::string::npos,
+               "automatic by default with a player that knows it");
+        capable.names.pop_back();
         expect(enabled.set("display.direct", "on") && !active(older) &&
                    active(capable),
                "direct requires compatible player and opt-in");
+        expect(enabled.set("display.direct", "auto") &&
+                   text(capable).find("display.direct") == std::string::npos,
+               "automatic mode never reaches a two-choice player");
+        capable.names.push_back("direct-auto");
+        expect(text(capable).find(R"("display.direct": "auto")") !=
+                   std::string::npos,
+               "automatic is a distinct choice, never forced");
+        const auto* scale = find_option("display.render_scale");
+        expect(scale && enabled.set("display.render_scale", "150") &&
+                   text(capable).find("display.render_scale") ==
+                       std::string::npos,
+               "a previous direct player never receives the new option");
+        capable.names.push_back("render-scale");
+        expect(scale &&
+                   option_state(*scale, Target::retail_166a, capable, enabled)
+                       .enabled &&
+                   text(capable).find(R"("display.render_scale": "150")") !=
+                       std::string::npos &&
+                   enabled.set("display.direct", "off") &&
+                   !option_state(*scale, Target::retail_166a, capable, enabled)
+                        .enabled &&
+                   text(capable).find("display.render_scale") ==
+                       std::string::npos &&
+                   enabled.set("display.direct", "on") &&
+                   text(capable).find(R"("display.render_scale": "150")") !=
+                       std::string::npos,
+               "scale follows the renderer without losing the choice");
+        expect(enabled.set("display.direct", "auto") &&
+                   enabled.set("display.render_scale", "100") &&
+                   text(capable).find("display.render_scale") ==
+                       std::string::npos,
+               "default scale is implicit");
+        UiState menu;
+        menu.page = Page::graphics;
+        menu.play_available = true;
+        const auto rows = rows_of(menu);
+        bool retried = false;
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            if (!rows[i].option || rows[i].option->id != "display.direct")
+                continue;
+            menu.focus = i;
+            const auto retry =
+                handle_input(menu, Input::activate, enabled, capable);
+            retried = retry.kind == EffectKind::option_changed &&
+                      retry.value == "auto" &&
+                      retry.option_id == "display.direct";
+            menu.game_running = true;
+            expect(handle_input(menu, Input::activate, enabled, capable).kind ==
+                       EffectKind::none,
+                   "no retry while playing");
+        }
+        expect(retried, "selecting automatic again requests one retry");
     }
     std::map<std::string, std::string, std::less<>> passed;
     for (const auto& option : resolve_for(Target::retail_166a, values, current))
@@ -499,6 +597,26 @@ void test_texture_filter() {
            "ui: the player can keep the game's filter");
     values.set("graphics.preset", "game-defaults");
     expect(passed(current).empty(), "ui: nothing under the game's settings");
+}
+
+// What the page over the game leaves, and nothing else.
+void test_game_choices() {
+    OptionValues values;
+    expect(values.take_game_choices("graphics.view_distance=2\n"
+                                    "display.frame_cap=90\n"
+                                    "graphics.anisotropy=32\n"
+                                    "display.mode=windowed\n"
+                                    "no sign\n=\n"
+                                    "display.performance_panel=full") == 3,
+           "game choices: three known values");
+    expect(values.value(*find_option("graphics.view_distance")) == "2" &&
+               values.value(*find_option("display.frame_cap")) == "90" &&
+               values.value(*find_option("display.performance_panel")) ==
+                   "full" &&
+               !values.stored(*find_option("graphics.anisotropy")) &&
+               !values.stored(*find_option("display.mode")),
+           "game choices: a wrong value or another setting changes nothing");
+    expect(values.take_game_choices("") == 0, "game choices: an empty file");
 }
 
 // The view distance stays the game's own unless the player asks.
@@ -667,6 +785,39 @@ void test_navigation() {
     expect(state.page == Page::home, "ui: pages wrap around");
 }
 
+// Our own program beside the original one: offered only with a player that
+// brings it, chosen on the home page, and named by Play.
+void own_program_row() {
+    OptionValues values;
+    UiState state;
+    state.play_available = true;
+    expect(rows_of(state).size() == 2, "ui: no program row without the client");
+    Capabilities capabilities;
+    capabilities.names = {"play", "native-client"};
+    state.native_offered = true;
+    const auto rows = rows_of(state);
+    expect(rows.size() == 3 && rows[1].kind == RowKind::option &&
+               rows[1].option != nullptr &&
+               rows[1].option->id == "gameplay.native" && rows[1].enabled &&
+               rows[2].kind == RowKind::update,
+           "ui: program row on the home page");
+    expect(play_label(state).en == "Play", "ui: Play starts the original game");
+    state.focus = 1;
+    const auto chosen =
+        handle_input(state, Input::activate, values, capabilities);
+    expect(chosen.kind == EffectKind::option_changed && chosen.value == "on",
+           "ui: our program chosen from the home page");
+    state.native_chosen = true;
+    expect(play_label(state).en == "Play in 64-bit",
+           "ui: Play says that our program starts");
+    state.game_running = true;
+    expect(
+        !rows_of(state)[1].enabled &&
+            handle_input(state, Input::activate, values, capabilities).kind ==
+                EffectKind::none,
+        "ui: program kept while a game runs");
+}
+
 // The playtester's report: last row of the preferences, also while
 // the game runs; its label then says what became of it.
 void test_report_row() {
@@ -701,7 +852,17 @@ void test_wheel_page() {
                rows_of(state)[0].kind == RowKind::text &&
                press(Input::activate) == EffectKind::none,
            "ui: no wheel, no setup");
+    state.wheel_manual = true;
+    expect(press(Input::activate) == EffectKind::manual_wheel,
+           "ui: Xbox wheel requires explicit consent");
+    state.wheel_manual = false;
+    state.wheel_suggest = true;
     state.wheel_devices = {"Wheel"};
+    press(Input::down);
+    expect(press(Input::activate) == EffectKind::suggest_wheel,
+           "ui: accept centred steering");
+    state.wheel_suggest = false;
+    state.focus = 0;
     expect(press(Input::activate) == EffectKind::start_wheel,
            "ui: a wheel can be set up");
     state.game_running = true;
@@ -832,6 +993,32 @@ void test_game_folder_row() {
     state.game_running = false;
     state.page = Page::graphics;
     const auto graphics = rows_of(state);
+    state.page = Page::gameplay;
+    state.can_install_disc = true;
+    const auto setup = rows_of(state);
+    expect(setup.size() == rows.size() + 1 &&
+               setup.back().kind == RowKind::game_folder,
+           "disc keeps game folder last");
+    state.focus = rows.size() - 1;
+    expect(handle_input(state, Input::activate, values, {}).kind ==
+               EffectKind::install_disc,
+           "disc from gameplay");
+    state.preparing = true;
+    expect(handle_input(state, Input::activate, values, {}).kind ==
+               EffectKind::none,
+           "disc blocked during preparation");
+    state.preparing = false;
+    state.game_running = true;
+    expect(handle_input(state, Input::activate, values, {}).kind ==
+               EffectKind::none,
+           "disc blocked in game");
+    state.game_running = false;
+    state.trials = true;
+    expect(std::ranges::none_of(rows_of(state),
+                                [](const Row& row) {
+                                    return row.kind == RowKind::install_disc;
+                                }),
+           "disc absent from trials");
     expect(std::none_of(
                graphics.begin(), graphics.end(),
                [](const Row& row) { return row.kind == RowKind::game_folder; }),
@@ -1206,6 +1393,93 @@ void test_uninstall_page() {
 }
 
 void test_language() {
+    expect(translations().size() == 542,
+           "catalogue: a phrase was added or removed");
+    std::string_view previous;
+    const auto fields = [](std::string_view text) {
+        std::size_t count = 0;
+        for (std::size_t i = 0; i < text.size(); ++i) {
+            if (text[i] == '{') {
+                if (++i == text.size() || text[i] != '}')
+                    return -1;
+                ++count;
+            } else if (text[i] == '}')
+                return -1;
+        }
+        return static_cast<int>(count);
+    };
+    for (const auto& entry : translations()) {
+        const auto key = entry.words[1];
+        expect(previous < key, "catalogue: unique sorted keys");
+        previous = key;
+        for (auto lang : kLanguages) {
+            const auto value = entry.words[static_cast<std::size_t>(lang)];
+            expect(value.find_first_not_of(" \r\n\t") !=
+                           std::string_view::npos &&
+                       translated(lang, key) == value,
+                   "catalogue: every language has a nonempty phrase");
+            expect(fields(value) >= 0 && fields(key) == fields(value),
+                   "catalogue: same fields");
+        }
+    }
+    const auto covered = [](Text text) {
+        if (text.en == text.fr)
+            return;
+        for (const auto& entry : translations())
+            if (entry.words[1] == text.en)
+                return;
+        expect(false, "catalogue: missing option or page translation");
+    };
+    for (auto page : kPages)
+        covered(page_title(page));
+    for (const auto& option : option_table()) {
+        covered(option.label);
+        covered(option.help);
+        covered(option.unknown_reason);
+        covered(option.unknown_value);
+        for (auto target : kTargets)
+            covered(option.rule(target).reason);
+        for (const auto& choice : option.choices)
+            covered(choice.label);
+    }
+    const auto& preference = *find_option("launcher.language");
+    expect(preference.choices.size() == 8, "automatic and seven languages");
+    for (auto locale : kLanguages) {
+        const auto id = language_code(locale);
+        std::string error;
+        auto values = OptionValues::read(
+            R"({"schema":1,"values":{"launcher.language":"fr","controls.rumble":"off","future.key":"old"}})",
+            error);
+        expect(error.empty() && values.value(preference) == "fr" &&
+                   values.set(preference.id, id),
+               "read older preferences");
+        auto saved = OptionValues::read(values.write(), error);
+        expect(error.empty() && saved.value(preference) == id &&
+                   saved.unknown_count() == 1 &&
+                   saved.value(*find_option("controls.rumble")) == "off",
+               "language persists without losing preferences");
+        expect(choose_language(id, {"zz"}) == locale &&
+                   choose_language("auto", {"zz", std::string(id) + "-XX"}) ==
+                       locale,
+               "forced and Windows choice");
+        for (auto phase :
+             {UpdatePhase::idle, UpdatePhase::checking, UpdatePhase::up_to_date,
+              UpdatePhase::available, UpdatePhase::downloading,
+              UpdatePhase::applied, UpdatePhase::offline, UpdatePhase::refused,
+              UpdatePhase::failed, UpdatePhase::cancelled,
+              UpdatePhase::rolled_back}) {
+            UiState state;
+            state.language = locale;
+            state.update.phase = phase;
+            state.update.installed = "1.0.0";
+            state.update.available = "1.1.0";
+            state.update.total_bytes = 100;
+            expect(!update_line(state).empty(), "translated update");
+        }
+    }
+    expect(choose_language("auto", {"PT-pt"}) == Language::portuguese &&
+               choose_language("auto", {}) == Language::english,
+           "Portugal and fallback");
     expect(choose_language("fr", {"en-US"}) == Language::french,
            "language: forced French");
     expect(choose_language("en", {"fr-FR"}) == Language::english,
@@ -1215,8 +1489,8 @@ void test_language() {
     expect(choose_language("auto", {"en-GB", "fr-FR"}) == Language::english,
            "language: the first language the launcher knows decides");
     expect(choose_language("auto", {"de-DE", "fr-CH", "en-US"}) ==
-               Language::french,
-           "language: a language the launcher lacks is passed over");
+               Language::german,
+           "language: German before French");
     expect(choose_language("auto", {"en-US"}) == Language::english,
            "language: English otherwise");
     expect(choose_language("auto", {"fry-NL"}) == Language::english,
@@ -1567,8 +1841,10 @@ int main() {
     test_video_options();
     test_texture_filter();
     test_view_distance();
+    test_game_choices();
     test_system_preferences();
     test_report_row();
+    own_program_row();
     test_games_page();
     test_wheel_page();
     test_launch_record();

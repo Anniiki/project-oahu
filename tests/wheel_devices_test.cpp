@@ -40,6 +40,8 @@ struct FakeModel {
     std::atomic<int> exclusive{0};
     std::atomic<bool> taken{false}; // by another program
     std::atomic<bool> no_effects{false};
+    std::atomic<bool> no_damper{false};
+    std::atomic<int> damper_attempts{0};
     std::atomic<LONG> torque{0}, damping{0};
     std::atomic<bool> pushing{false}; // the constant force runs
     std::atomic<int> effects{0};
@@ -107,6 +109,10 @@ class FakeEffect final : public IDirectInputEffect {
         return DI_OK;
     }
     STDMETHODIMP Start(DWORD, DWORD) override {
+        if (!torque_ && model_.no_damper) {
+            ++model_.damper_attempts;
+            return DIERR_UNSUPPORTED;
+        }
         if (torque_) {
             model_.pushing = true;
             ++model_.starts;
@@ -598,6 +604,18 @@ void test_force() {
         base.taken = false;
     }
     {
+        base.no_damper = true;
+        Watcher watcher(create_fake, nullptr, wanted, ForceAxis{0, 0});
+        expect(wait_for([&] {
+                   watcher.set_force({0.7f, 0.2f});
+                   return watcher.snapshot().force && base.pushing &&
+                          base.torque == 7000 && base.effects == 1 &&
+                          base.damper_attempts == 1;
+               }),
+               "force: constant force survives a refused damper");
+    }
+    {
+        base.no_damper = false;
         base.no_effects = true;
         Watcher watcher(create_fake, nullptr, wanted, ForceAxis{0, 0});
         const auto until = GetTickCount64() + 1800;
@@ -632,6 +650,74 @@ void test_twins() {
     expect(wait_for(both), "twins: back in its place");
 }
 
+std::atomic<int> xbox_type{1};
+std::optional<XboxReading> read_fake_xbox(unsigned slot) noexcept {
+    if (slot != 2 || xbox_type == 0)
+        return std::nullopt;
+    return XboxReading{xbox_type == 1,
+                       xbox_controls(-32768, 0, 255, 1, 0x0300)};
+}
+
+void test_xbox() {
+    const DeviceKey slot{0, 0, 2, DeviceKey::Bus::xbox_wheel};
+    {
+        Watcher watcher(create_fake, nullptr, {}, std::nullopt, read_fake_xbox);
+        expect(wait_for([&] {
+                   const auto now = watcher.snapshot();
+                   return now.devices.size() == 4 &&
+                          now.devices[0].key == kBase &&
+                          now.devices[1].key == slot && !now.devices[1].force &&
+                          now.states[1] && now.states[1]->axes[0] == 0 &&
+                          now.states[1]->axes[2] == 65535 &&
+                          now.states[1]->axes[3] == 257 &&
+                          now.states[1]->buttons[8] &&
+                          now.states[1]->buttons[9];
+               }),
+               "Xbox wheel: before accessories, both triggers and paddles");
+    }
+    {
+        Watcher watcher(create_fake, nullptr, {slot, kPedalsA}, std::nullopt,
+                        read_fake_xbox);
+        expect(wait_for([&] {
+                   const auto now = watcher.snapshot();
+                   return now.states.size() == 2 && now.states[0] &&
+                          now.states[1];
+               }),
+               "Xbox wheel with separate pedals");
+        xbox_type = 2;
+        expect(wait_for([&] {
+                   const auto now = watcher.snapshot();
+                   return now.states.size() == 2 && !now.states[0] &&
+                          now.states[1];
+               }),
+               "Xbox pad cannot replace a wheel");
+    }
+    {
+        DeviceKey movi = slot;
+        movi.bus = DeviceKey::Bus::xbox_manual;
+        Watcher watcher(create_fake, nullptr, {movi}, std::nullopt,
+                        read_fake_xbox);
+        expect(wait_for([&] {
+                   const auto now = watcher.snapshot();
+                   return now.states.size() == 1 && now.states[0];
+               }),
+               "Xbox gamepad subtype only after explicit choice");
+        xbox_type = 0;
+        expect(wait_for([&] {
+                   const auto now = watcher.snapshot();
+                   return now.states.size() == 1 && !now.states[0];
+               }),
+               "Xbox disconnect clears state");
+        xbox_type = 2;
+        const auto before = watcher.snapshot().reads;
+        expect(
+            wait_for([&] { return watcher.snapshot().reads > before + 3; }) &&
+                !watcher.snapshot().states[0],
+            "manual Xbox source stays disconnected");
+        xbox_type = 0;
+    }
+}
+
 void test_refused() {
     Watcher watcher(create_refused, nullptr);
     expect(wait_for([&] {
@@ -648,6 +734,7 @@ int main() {
     test_unplug();
     test_twins();
     test_force();
+    test_xbox();
     test_refused();
     std::printf("wheel devices: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

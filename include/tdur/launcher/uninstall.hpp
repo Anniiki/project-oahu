@@ -3,7 +3,7 @@
 // Shortcuts, the Windows uninstall entry and removal.
 // The launcher
 // removes what it placed and asks the player mode to remove what the player
-// placed (player.hpp); the progress made with Projet Oʻahu is kept unless
+// placed (player.hpp); the progress made with Project Oʻahu is kept unless
 // its removal is asked. Nothing outside the root is touched but the
 // shortcuts and the entry, each removed only when it names this root.
 
@@ -23,8 +23,11 @@ namespace tdur::launcher {
 inline constexpr std::wstring_view kUninstallKey =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\"
     L"ProjetOahu-Lanceur";
-inline constexpr std::wstring_view kDisplayName = L"Projet Oʻahu";
-inline constexpr std::wstring_view kShortcutFileName = L"Projet Oʻahu.lnk";
+inline constexpr std::wstring_view kDisplayName = L"Project Oʻahu";
+inline constexpr std::wstring_view kShortcutFileName = L"Project Oʻahu.lnk";
+// The name of the project up to version 0.1.3.
+inline constexpr std::wstring_view kFormerShortcutFileName =
+    L"Projet Oʻahu.lnk";
 // Keys of the tests live under this one only.
 inline constexpr std::wstring_view kTestKeyPrefix =
     L"Software\\ProjetOahu-Essais\\";
@@ -107,6 +110,13 @@ bool refresh_uninstall_entry(const RegistrationPlaces& places,
                              std::string_view version, bool resize,
                              std::string& error);
 
+// The shortcuts of this installation take the project's present name; one
+// the player removed or renamed is not made again, and the former one stays
+// beside a present name that starts something else. False when one fails.
+bool rename_former_shortcuts(const RegistrationPlaces& places,
+                             const std::filesystem::path& root,
+                             std::string& error);
+
 // Stage one of an uninstallation: a copy of the running launcher, in the
 // user's temporary folder, waits for this process to end, then removes the
 // installation, since a running program cannot delete its own folder. The
@@ -129,7 +139,7 @@ struct UninstallRequest {
     std::filesystem::path root;
     RegistrationPlaces places;
     // Programs of the direct renderer, prepared for the whole account (see
-    // prepare_direct_renderer): derived data, always removed. Empty: none.
+    // prepare_direct_renderer). Removed only inside this root. Empty: none.
     std::filesystem::path shader_programs;
     bool purge_progress = false;
     // Test variants: the stand-in player is a console program.

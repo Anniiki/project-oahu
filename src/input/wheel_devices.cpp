@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <utility>
+#include <xinput.h>
 
 namespace tdur::input::wheel {
 namespace {
@@ -15,6 +16,28 @@ using namespace std::chrono_literals;
 constexpr auto kReadEvery = 4ms;
 constexpr auto kListEvery = 3s;
 constexpr int kForceTries = 250; // a second
+
+// The system's XInput, loaded at the first reading of a slot and never freed.
+// Linked in, it would load with the mod: Windows then starts a multithreaded
+// apartment in the game before its first instruction.
+struct XInput {
+    decltype(&XInputGetState) state{};
+    decltype(&XInputGetCapabilities) capabilities{};
+    XInput() noexcept {
+        const HMODULE library = LoadLibraryExW(L"xinput1_4.dll", nullptr,
+                                               LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (library == nullptr)
+            return;
+        state = reinterpret_cast<decltype(state)>(
+            reinterpret_cast<void*>(GetProcAddress(library, "XInputGetState")));
+        capabilities =
+            reinterpret_cast<decltype(capabilities)>(reinterpret_cast<void*>(
+                GetProcAddress(library, "XInputGetCapabilities")));
+    }
+    explicit operator bool() const noexcept {
+        return state != nullptr && capabilities != nullptr;
+    }
+};
 
 constexpr DWORD kAxisOffsets[kAxes] = {offsetof(DIJOYSTATE2, lX),
                                        offsetof(DIJOYSTATE2, lY),
@@ -414,8 +437,14 @@ bool OpenDevice::push(const std::optional<Force>& wanted) noexcept {
     effect.cbTypeSpecificParams = sizeof(condition);
     effect.lpvTypeSpecificParams = &condition;
     // Many wheels have no damper: the torque does without it.
-    if (!no_damper_ && FAILED(give(damper_, GUID_Damper)))
-        no_damper_ = damper_ == nullptr;
+    if (!no_damper_ && FAILED(give(damper_, GUID_Damper))) {
+        if (damper_ != nullptr) {
+            damper_->Stop();
+            damper_->Release();
+            damper_ = nullptr;
+        }
+        no_damper_ = true;
+    }
     sent_ = next;
     if (start)
         started_at_ = now;
@@ -436,10 +465,41 @@ void OpenDevice::close() noexcept {
     device_ = nullptr;
 }
 
+DeviceState xbox_controls(std::int16_t x, std::int16_t y, std::uint8_t gas,
+                          std::uint8_t brake, std::uint16_t buttons) noexcept {
+    DeviceState state;
+    state.axes[0] = kAxisCentre + x;
+    state.axes[1] = kAxisCentre + y; // combined pedals on some wheels
+    state.axes[2] = 257 * gas;
+    state.axes[3] = 257 * brake;
+    for (std::size_t i = 0; i < 4; ++i)
+        state.has_axis.set(i);
+    state.buttons = std::bitset<kButtons>(buttons);
+    return state;
+}
+
+std::optional<XboxReading> read_xbox(unsigned slot) noexcept {
+    if (slot >= XUSER_MAX_COUNT)
+        return std::nullopt;
+    static const XInput xinput;
+    XINPUT_CAPABILITIES caps{};
+    XINPUT_STATE state{};
+    if (!xinput || xinput.state(slot, &state) != ERROR_SUCCESS ||
+        xinput.capabilities(slot, 0, &caps) != ERROR_SUCCESS ||
+        (caps.SubType != XINPUT_DEVSUBTYPE_WHEEL &&
+         caps.SubType != XINPUT_DEVSUBTYPE_GAMEPAD))
+        return std::nullopt;
+    const auto& pad = state.Gamepad;
+    return XboxReading{caps.SubType == XINPUT_DEVSUBTYPE_WHEEL,
+                       xbox_controls(pad.sThumbLX, pad.sThumbLY,
+                                     pad.bRightTrigger, pad.bLeftTrigger,
+                                     pad.wButtons)};
+}
+
 Watcher::Watcher(CreateDirectInput create, HWND window,
                  std::vector<DeviceKey> wanted,
-                 std::optional<ForceAxis> force_axis)
-    : wanted_(std::move(wanted)), force_axis_(force_axis),
+                 std::optional<ForceAxis> force_axis, ReadXbox xbox)
+    : xbox_(xbox), wanted_(std::move(wanted)), force_axis_(force_axis),
       thread_([this, create, window] { run(create, window); }) {}
 
 Watcher::~Watcher() {
@@ -569,6 +629,10 @@ void Watcher::watch(CreateDirectInput create, HWND window) {
         infos[i].key = wanted_[i];
     std::vector<OpenDevice> open(infos.size());
     std::vector<bool> present(infos.size(), false);
+    std::array<std::chrono::steady_clock::time_point, XUSER_MAX_COUNT> retry{};
+    for (std::size_t i = 0; i < infos.size(); ++i)
+        if (infos[i].key.bus != DeviceKey::Bus::direct)
+            present[i] = true; // no DirectInput listing needed for this slot
     auto list_at = std::chrono::steady_clock::now();
     std::uint64_t reads = 0;
     bool lost = false;
@@ -585,6 +649,35 @@ void Watcher::watch(CreateDirectInput create, HWND window) {
         if (missing && now >= list_at && !listing.running())
             listing.start(create, fixed ? &wanted_ : nullptr);
         if (auto listed = listing.take()) {
+            if (!fixed && xbox_) {
+                std::optional<DeviceInfo> manual;
+                unsigned ambiguous = 0;
+                for (unsigned slot = 0; slot < XUSER_MAX_COUNT; ++slot) {
+                    const auto reading = xbox_(slot);
+                    if (!reading)
+                        continue;
+                    DeviceInfo info;
+                    info.key = {0, 0, static_cast<std::uint8_t>(slot),
+                                reading->wheel ? DeviceKey::Bus::xbox_wheel
+                                               : DeviceKey::Bus::xbox_manual};
+                    info.name = "XInput " + std::to_string(slot + 1);
+                    info.driving = reading->wheel;
+                    if (!info.driving) {
+                        ++ambiguous;
+                        manual = std::move(info);
+                        continue;
+                    }
+                    const auto at = std::find_if(
+                        listed->begin(), listed->end(),
+                        [](const DeviceInfo& other) { return !other.driving; });
+                    listed->insert(at, std::move(info));
+                    if (listed->size() > kMaxDevices)
+                        listed->pop_back();
+                }
+                // Count every slot before applying the four-device limit.
+                if (ambiguous == 1 && listed->size() < kMaxDevices)
+                    listed->push_back(std::move(*manual));
+            }
             if (fixed) {
                 for (const auto& info : *listed) {
                     const auto at = static_cast<std::size_t>(
@@ -614,12 +707,31 @@ void Watcher::watch(CreateDirectInput create, HWND window) {
                 open.clear();
                 open.resize(infos.size());
                 for (std::size_t i = 0; i < infos.size(); ++i)
-                    open[i].open(*input, infos[i].instance, window);
+                    if (infos[i].key.bus == DeviceKey::Bus::direct)
+                        open[i].open(*input, infos[i].instance, window);
             }
             list_at = std::chrono::steady_clock::now() + kListEvery;
         }
         std::vector<std::optional<DeviceState>> states(infos.size());
         for (std::size_t i = 0; i < infos.size(); ++i) {
+            const auto key = infos[i].key;
+            if (key.bus != DeviceKey::Bus::direct) {
+                if (xbox_ && key.rank < retry.size() &&
+                    now >= retry[key.rank]) {
+                    const auto value = xbox_(key.rank);
+                    if (value &&
+                        value->wheel == (key.bus == DeviceKey::Bus::xbox_wheel))
+                        states[i] = value->state;
+                    else if (fixed && key.bus == DeviceKey::Bus::xbox_manual)
+                        // A replacement pad would have precisely the same
+                        // identity. Never adopt it during this session.
+                        retry[key.rank] =
+                            std::chrono::steady_clock::time_point::max();
+                    else
+                        retry[key.rank] = now + 1s;
+                }
+                continue;
+            }
             bool gone = false;
             states[i] = open[i].read(gone);
             if (gone && fixed && present[i]) {

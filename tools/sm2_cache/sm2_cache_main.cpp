@@ -6,8 +6,8 @@ namespace {
 namespace fs = std::filesystem;
 int usage() {
     std::cerr << "usage: tdur_sm2_cache --game <exe> --cache <directory> "
-                 "[--dxc <directory>] [--jobs <n>] [--shadows] [--indexed] "
-                 "[--fxc] [--retail] [--no-compile]\n";
+                 "[--dxc <directory>] [--jobs <n|auto>] [--shadows] "
+                 "[--indexed] [--fxc] [--retail] [--no-compile]\n";
     return 2;
 }
 
@@ -30,8 +30,12 @@ int wmain(int argc, wchar_t** argv) {
             dxc_dir = fs::path(argv[++i]);
         } else if (a == L"--jobs" && i + 1 < argc) {
             try {
-                jobs = static_cast<unsigned int>(
-                    std::clamp(std::stoul(argv[++i]), 1UL, 16UL));
+                const std::wstring count = argv[++i];
+                if (count == L"auto")
+                    jobs = 0;
+                else
+                    jobs = static_cast<unsigned int>(
+                        std::clamp(std::stoul(count), 1UL, 16UL));
             } catch (const std::exception&) {
                 return usage();
             }
@@ -65,6 +69,16 @@ int wmain(int argc, wchar_t** argv) {
     const auto r = tdur::render::d3d9sm2::prepare_cache(job);
     std::cout << "done=" << r.done << " total=" << r.total << " fast=" << r.fast
               << " reused=" << r.reused << " generated=" << r.generated << '\n';
+    const auto& t = r.timing;
+    if (r && !r.fast)
+        std::cout << "sources=" << t.sources << " groups=" << t.groups
+                  << " priority=" << t.prioritized << " workers=" << t.workers
+                  << " compiler_calls=" << t.calls << " scan_us=" << t.scan_us
+                  << " translate_us=" << t.translate_us
+                  << " build_us=" << t.build_us << " report_us=" << t.report_us
+                  << " publish_us=" << t.publish_us
+                  << " sum_compiler_us=" << t.compiler_us
+                  << " sum_save_us=" << t.save_us << '\n';
     if (!r)
         std::cerr << r.message << '\n';
     return r                                                          ? 0

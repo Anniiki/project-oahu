@@ -1,5 +1,7 @@
 #include "tdur/render/d3d9dev/d3d9_device.hpp"
 
+#include "producer_census.hpp"
+
 #include "tdur/render/d3d12core/d3d12_core.hpp"
 #include "tdur/render/d3d9dev/call_queue.hpp"
 #include "tdur/render/d3d9dev/d3d9_scene.hpp"
@@ -383,6 +385,31 @@ struct Image {
     [[nodiscard]] UINT level_height(UINT level) const {
         return level_extent(height, level);
     }
+    [[nodiscard]] UINT pixels_x(UINT level = 0) const {
+        return tex ? tex->level_width(level) : level_width(level);
+    }
+    [[nodiscard]] UINT pixels_y(UINT level = 0) const {
+        return tex ? tex->level_height(level) : level_height(level);
+    }
+    [[nodiscard]] bool enlarged() const {
+        return pixels_x() != width || pixels_y() != height;
+    }
+    [[nodiscard]] RECT pixels(RECT r) const {
+        if (!enlarged())
+            return r;
+        return {MulDiv(r.left, static_cast<int>(pixels_x()),
+                       static_cast<int>(width)),
+                MulDiv(r.top, static_cast<int>(pixels_y()),
+                       static_cast<int>(height)),
+                MulDiv(r.right, static_cast<int>(pixels_x()),
+                       static_cast<int>(width)),
+                MulDiv(r.bottom, static_cast<int>(pixels_y()),
+                       static_cast<int>(height))};
+    }
+    [[nodiscard]] RECT whole() const {
+        return {0, 0, static_cast<LONG>(pixels_x()),
+                static_cast<LONG>(pixels_y())};
+    }
     [[nodiscard]] ID3D12Resource* resource() const {
         return tex ? tex->resource() : swap_buffer.Get();
     }
@@ -525,7 +552,21 @@ class BlitPipelines {
         if (const auto it = pipelines_.find(key); it != pipelines_.end()) {
             return it->second.Get();
         }
-        const auto& pixel = pixel_[filter == StretchFilter::point ? 0 : 1];
+        if (filter == StretchFilter::area && !reduce_) {
+            if (FAILED(D3DCompile(kReduceHlsl, std::strlen(kReduceHlsl),
+                                  "tdur-area", nullptr, nullptr, "psReduce",
+                                  "ps_5_0",
+                                  D3DCOMPILE_ENABLE_STRICTNESS |
+                                      D3DCOMPILE_WARNINGS_ARE_ERRORS,
+                                  0, reduce_.GetAddressOf(), nullptr))) {
+                why = "area filter compilation";
+                return nullptr;
+            }
+        }
+        const auto& pixel =
+            filter == StretchFilter::area
+                ? reduce_
+                : pixel_[filter == StretchFilter::point ? 0 : 1];
         D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
         desc.pRootSignature = root_.Get();
         desc.VS = {vertex_->GetBufferPointer(), vertex_->GetBufferSize()};
@@ -556,6 +597,7 @@ class BlitPipelines {
   private:
     ComPtr<ID3D12RootSignature> root_;
     ComPtr<ID3DBlob> vertex_;
+    ComPtr<ID3DBlob> reduce_;
     std::array<ComPtr<ID3DBlob>, 2> pixel_;
     std::map<std::pair<int, int>, ComPtr<ID3D12PipelineState>> pipelines_;
 };
@@ -670,6 +712,7 @@ struct FrameCensus {
     std::int64_t begin_ticks{}, flush_ticks{};
     std::uint64_t last_resource_us{}, last_pipeline_us{};
     GpuTimer timer;
+    GpuTimer per_list;
     FrameCounters start; // totals at the start of the block
     std::uint64_t blocks = 0;
     std::uint64_t frame_ticks = 0;
@@ -1250,6 +1293,59 @@ struct ProgramData {
     std::array<std::uint8_t, 3> state{}; // 0 not tried, 1 loaded, 2 refused
 };
 
+// Lab only. Use the same alpha comparison, sampler kinds and shadow
+// macros. Do not write to the prepared program store or the driver library.
+std::vector<std::byte> compile_alpha_samples(const ProgramData& program,
+                                             bool fixed,
+                                             std::uint16_t shadows) {
+    std::string source;
+    const char* entry = "main";
+    if (fixed) {
+        source = kFixedFunctionHlsl;
+        source += R"(
+struct SampleVarying {
+    float4 pos : SV_Position;
+    sample float4 colour : COLOR0;
+    sample float2 uv : TEXCOORD0;
+};
+float4 psSamples(SampleVarying i) : SV_Target0 {
+    Varying v;
+    v.pos = i.pos;
+    v.colour = i.colour;
+    v.uv = i.uv;
+    return psModulate(v);
+}
+)";
+        entry = "psSamples";
+    } else {
+        const auto parsed = sm2::parse_program(program.tokens);
+        if (!parsed)
+            return {};
+        auto translated = sm2::translate_to_hlsl(*parsed, true);
+        if (!translated)
+            return {};
+        source = std::move(translated->hlsl);
+    }
+    std::array<D3D_SHADER_MACRO, 18> macros{};
+    std::array<std::string, 16> names;
+    macros[0] = {"D3D9_ALPHA_TEST", "1"};
+    std::size_t next = 1;
+    for (unsigned slot = 0; slot < names.size(); ++slot) {
+        if ((shadows & (1u << slot)) != 0) {
+            names[slot] = "D3D9_SHADOW_SLOT_" + std::to_string(slot);
+            macros[next++] = {names[slot].c_str(), "1"};
+        }
+    }
+    ComPtr<ID3DBlob> code;
+    const HRESULT hr = D3DCompile(
+        source.data(), source.size(), "alpha-samples", macros.data(), nullptr,
+        entry, "ps_5_1", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, nullptr);
+    if (FAILED(hr) || !code)
+        return {};
+    const auto* bytes = static_cast<const std::byte*>(code->GetBufferPointer());
+    return {bytes, bytes + code->GetBufferSize()};
+}
+
 template <class I> class Shader final : public ChildBase<I> {
   public:
     Shader(Device* device, Kind kind, std::unique_ptr<ProgramData> program)
@@ -1480,6 +1576,25 @@ struct ThreadedDeviceDeleter {
     void operator()(ThreadedDevice* front) const;
 };
 
+struct RouteScope {
+    explicit RouteScope(bool enabled, std::int64_t& total)
+        : ticks(enabled ? &total : nullptr) {
+        if (ticks)
+            QueryPerformanceCounter(&start);
+    }
+    void stop() {
+        if (ticks) {
+            LARGE_INTEGER now{};
+            QueryPerformanceCounter(&now);
+            *ticks += now.QuadPart - start.QuadPart;
+            ticks = nullptr;
+        }
+    }
+    ~RouteScope() { stop(); }
+    LARGE_INTEGER start{};
+    std::int64_t* ticks;
+};
+
 class Device final : public IDirect3DDevice9 {
     friend class Query;
     friend class VolumeTexture;
@@ -1569,6 +1684,12 @@ class Device final : public IDirect3DDevice9 {
     HRESULT save_pipelines();
     void log_readbacks();
     void fail_next_reset() { fail_next_reset_ = true; }
+    HRESULT simulate_removal() {
+        if (!options_.warp)
+            return D3DERR_INVALIDCALL;
+        removed(DXGI_ERROR_DEVICE_REMOVED);
+        return S_OK;
+    }
     std::recursive_mutex& mutex() { return mutex_; }
     [[nodiscard]] bool multithreaded() const { return multithreaded_; }
 
@@ -2098,6 +2219,7 @@ class Device final : public IDirect3DDevice9 {
                                                        const float* data,
                                                        UINT count) override {
         Guard guard(this);
+        RouteScope scope(options_.route_detail, stats_.route.constants);
         if (recording_ != nullptr) {
             return record_floats(recording_->record().vs_float,
                                  vs_constants_.registers(), start, data, count);
@@ -2213,6 +2335,7 @@ class Device final : public IDirect3DDevice9 {
                                                       const float* data,
                                                       UINT count) override {
         Guard guard(this);
+        RouteScope scope(options_.route_detail, stats_.route.constants);
         if (recording_ != nullptr) {
             return record_floats(recording_->record().ps_float,
                                  ps_constants_.registers(), start, data, count);
@@ -2304,6 +2427,7 @@ class Device final : public IDirect3DDevice9 {
     // Marks the device removed when D3D12 says so (after a failed submit,
     // present or command list).
     void note_removal();
+    void removed(HRESULT reason);
     struct Stream {
         VertexBuffer* buffer = nullptr;
         UINT offset = 0;
@@ -2454,8 +2578,11 @@ class Device final : public IDirect3DDevice9 {
     void capture_if_requested(Image& shown);
     void finish_capture(std::uint64_t fence);
     Image& resolve(const Surface& surface) const {
-        return surface.backbuffer() ? *back_[swap_->current_index()]
-                                    : *surface.image();
+        if (!surface.backbuffer())
+            return *surface.image();
+        if (scale_ && !scale_->reduced)
+            return *scale_->frame;
+        return *back_[swap_->current_index()];
     }
     std::expected<core::UploadSpan, std::string>
     upload_alloc(std::uint64_t size, std::uint64_t alignment,
@@ -2496,10 +2623,20 @@ class Device final : public IDirect3DDevice9 {
     // depth or stencil test is on (new policy).
     [[nodiscard]] bool want_depth() const;
     void viewport_to_target();
+    std::expected<void, std::string> bind_pipeline(const DrawShape& shape);
     std::expected<void, std::string> prepare_draw(const DrawShape& shape,
                                                   Converted& converted);
     [[nodiscard]] D3DMATRIX transform(D3DTRANSFORMSTATETYPE state) const;
     bool compile_fixed_programs();
+    void count_draw() noexcept {
+        ++stats_.draws;
+        if (alpha_samples_ && bound_.alpha_candidate) {
+            if (pso_pixel_variant_ == core::ProgramVariant::alpha_samples)
+                ++stats_.alpha_sample_draws;
+            else
+                ++stats_.alpha_sample_fallbacks;
+        }
+    }
     bool load_variant(ProgramData& program, core::ProgramVariant variant,
                       bool vertex);
     HRESULT create_shader(const DWORD* function, bool vertex, void** out);
@@ -2513,6 +2650,7 @@ class Device final : public IDirect3DDevice9 {
     HWND focus_;
     DWORD behavior_;
     DirectOptions options_;
+    bool alpha_samples_ = false;
     bool multithreaded_;
     std::recursive_mutex mutex_;
     D3DPRESENT_PARAMETERS params_{};
@@ -2542,6 +2680,27 @@ class Device final : public IDirect3DDevice9 {
     bool capture_pending_ = false;
     // StretchRect drawn (scaled, converting, or resolved then scaled).
     std::unique_ptr<BlitPipelines> blit_;
+    struct Scale {
+        UINT width{}, height{};
+        std::shared_ptr<Image> frame;
+        // A live image stays at the same address for all surfaces and views.
+        // Its logical companion is removed with it by retire().
+        struct Pair {
+            std::weak_ptr<Image> target;
+            std::shared_ptr<Image> backup;
+        };
+        std::unordered_map<Image*, Pair> native;
+        bool reduced = false;
+    };
+    std::unique_ptr<Scale> scale_;
+    void start_scale();
+    void finish_scale();
+    void stop_scale(const char* reason);
+    void release_views(Image& image);
+    std::shared_ptr<Image> physical_image(const res::TextureDesc& desc, UINT w,
+                                          UINT h);
+    std::shared_ptr<Image> create_image(const res::TextureDesc& desc,
+                                        const char* what, HRESULT& hr);
     // Native census of 256 frames and GPU time of the frame.
     std::unique_ptr<FrameCensus> census_;
     std::unique_ptr<core::UploadRing> upload_;
@@ -2570,6 +2729,7 @@ class Device final : public IDirect3DDevice9 {
     std::vector<std::array<D3D12_SAMPLER_DESC, 16>> sampler_contents_;
     std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 3> null_srv_{};
     ComPtr<ID3D12Resource> zero_buffer_;
+    D3D12_GPU_VIRTUAL_ADDRESS zero_address_ = 0;
 
     std::array<std::shared_ptr<Image>, core::DirectSwapChain::kMaxBuffers>
         back_;
@@ -2624,6 +2784,11 @@ class Device final : public IDirect3DDevice9 {
         std::array<D3D12_GPU_VIRTUAL_ADDRESS, core::kRootFixedState + 1>
             constants{};
         UINT sampler_block = ~0U;
+        std::uint32_t vertex_registers = 0;
+        std::uint32_t pixel_registers = 0;
+        bool fixed = false;
+        bool alpha_candidate = false;
+        bool reusable = false;
     };
     void set_vertex_buffers(UINT count, const D3D12_VERTEX_BUFFER_VIEW* views);
     void set_index_buffer(const D3D12_INDEX_BUFFER_VIEW& view);
@@ -2685,6 +2850,99 @@ class Device final : public IDirect3DDevice9 {
     friend class ThreadedDevice;
     std::unique_ptr<ThreadedDevice, ThreadedDeviceDeleter> front_;
     std::unique_ptr<CallQueue> queue_;
+    std::unique_ptr<CallQueue> recorder_;
+
+    // One writer of the list. Only immutable arguments cross this second
+    // queue. The list, PSOs, heaps and referenced allocations live through
+    // submission. The application never pushes to this queue.
+    void finish_draws() {
+        if (!recorder_)
+            return;
+        auto& m = stats_.profile;
+        const bool measure = profiling();
+        if (measure)
+            ++m.drains;
+        if (!recorder_->idle()) {
+            RouteScope wait(measure, m.drain_ticks);
+            if (recorder_->drain() && measure)
+                ++m.busy;
+        }
+    }
+
+    bool profiling() const {
+        return options_.route_profile && route_start_.QuadPart != 0;
+    }
+    std::uint64_t cycles() {
+        ULONG64 value{};
+        if (!QueryThreadCycleTime(GetCurrentThread(), &value))
+            ++stats_.profile.errors;
+        return value;
+    }
+    std::uint64_t thread_time() {
+        FILETIME created{}, exited{}, kernel{}, user{};
+        if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel,
+                            &user))
+            ++stats_.profile.errors;
+        return std::bit_cast<std::uint64_t>(kernel) +
+               std::bit_cast<std::uint64_t>(user);
+    }
+
+    // Sample one command in 64 on average. A fixed stride could always
+    // land on the same setter. The second interval contains no command.
+    template <class Command> void serial_record(Command call) {
+        auto* const cmd = immediate_list();
+        if (profiling() && options_.sample_recording) {
+            auto& m = stats_.profile;
+            ++m.calls;
+            random_ ^= random_ << 13;
+            random_ ^= random_ >> 17;
+            random_ ^= random_ << 5;
+            if ((random_ & 63U) == 0) {
+                ++m.samples;
+                const auto a = cycles();
+                call(cmd);
+                const auto b = cycles();
+                const auto c = cycles();
+                m.sample_cycles += b - a;
+                m.empty_cycles += c - b;
+                return;
+            }
+        }
+        call(cmd);
+    }
+    ID3D12GraphicsCommandList* immediate_list() {
+        finish_draws();
+        return list_;
+    }
+    template <class Command> void record(Command call) {
+        if (recorder_ && queue_->on_consumer()) {
+            recorder_->push(
+                [cmd = list_, call](void*, std::byte*) { call(cmd); }, 0);
+            ++stats_.recorded_calls;
+        } else {
+            serial_record(call);
+        }
+    }
+    void record_vertices(UINT slot, UINT count,
+                         const D3D12_VERTEX_BUFFER_VIEW* views) {
+        if (recorder_ && queue_->on_consumer() && count) {
+            const auto bytes = count * sizeof(*views);
+            auto* copy = recorder_->push(
+                [cmd = list_, slot, count](void*, std::byte* data) {
+                    cmd->IASetVertexBuffers(
+                        slot, count,
+                        reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(
+                            data));
+                },
+                bytes);
+            std::memcpy(copy, views, bytes);
+            ++stats_.recorded_calls;
+        } else {
+            serial_record([=](auto* cmd) {
+                cmd->IASetVertexBuffers(slot, count, views);
+            });
+        }
+    }
     // Presentations run and shown, counted by the rendering thread.
     std::atomic<std::uint32_t> frames_done_{0};
     std::atomic<std::uint32_t> frames_shown_{0};
@@ -2701,6 +2959,13 @@ class Device final : public IDirect3DDevice9 {
     unsigned guard_depth_ = 0;
     bool timing_ = false; // methods timed during this frame
     DirectStats stats_;
+    LARGE_INTEGER route_start_{};
+    std::uint32_t random_ = 0xc36a17b5U;
+    std::uint64_t cycle_start_{}, cpu_start_{}, waits_start_{}, full_start_{};
+    std::int64_t fence_start_ = 0;
+    CallQueue::Waits recorder_start_{};
+    unsigned profile_frame_ = 0;
+    bool timed_list_ = false;
     std::unordered_set<std::string> seen_;
 };
 
@@ -2797,8 +3062,8 @@ Query::~Query() {
     if (open_) {
         std::erase(device_->active_queries_, this);
         if (device_->list_)
-            device_->list_->EndQuery(heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION,
-                                     0);
+            device_->immediate_list()->EndQuery(heap_.Get(),
+                                                D3D12_QUERY_TYPE_OCCLUSION, 0);
     }
     if (open_ || fence_ > device_->completed()) {
         Device::Retired r;
@@ -2830,7 +3095,7 @@ HRESULT Query::Issue(DWORD flags) {
 
 HRESULT Query::issue(DWORD flags) {
     Device::Guard guard(device_);
-    auto* list = device_->list_;
+    auto* list = device_->immediate_list();
     if (!list || device_->lost_ != Device::Lost::none)
         return D3DERR_DEVICELOST;
     if (flags == D3DISSUE_BEGIN && heap_ && !open_) {
@@ -3644,7 +3909,7 @@ ID3D12GraphicsCommandList* Device::Port::list() {
     if (device_.list_ == nullptr) {
         (void)device_.begin_list();
     }
-    return device_.list_;
+    return device_.immediate_list();
 }
 
 core::CoreResult<std::uint64_t> Device::Port::submit() {
@@ -3748,13 +4013,23 @@ void Device::note_removal() {
         return;
     }
     const HRESULT reason = core_->device()->GetDeviceRemovedReason();
-    if (FAILED(reason)) {
-        lost_ = Lost::removed;
-        log("d3d12-direct-device-removed", hr_text(reason));
-    }
+    if (FAILED(reason))
+        removed(reason);
+}
+
+void Device::removed(HRESULT reason) {
+    finish_draws();
+    lost_ = Lost::removed;
+    log("d3d12-direct-device-removed", hr_text(reason));
 }
 
 bool Device::initialize(D3DPRESENT_PARAMETERS& p, std::string& reason) {
+    wchar_t samples_flag[2]{};
+    alpha_samples_ =
+        GetEnvironmentVariableW(L"TDUR_ALPHA_SAMPLES", samples_flag, 2) == 1 &&
+        samples_flag[0] == L'1';
+    if (alpha_samples_)
+        log("d3d12-direct-alpha-samples", "enabled=1");
     window_ = p.hDeviceWindow != nullptr ? p.hDeviceWindow : focus_;
     if (window_ == nullptr) {
         reason = "no window";
@@ -3798,6 +4073,18 @@ bool Device::initialize(D3DPRESENT_PARAMETERS& p, std::string& reason) {
         return false;
     }
     core_ = std::move(*created);
+    wchar_t expected[96]{};
+    const DWORD count =
+        GetEnvironmentVariableW(L"TDUR_DIRECT_ADAPTER", expected, 96);
+    if (count) {
+        const auto id = core_->adapter().AdapterLuid;
+        if (count >= 96 ||
+            std::format(L"{}.{}.{}", static_cast<UINT>(id.HighPart), id.LowPart,
+                        core_->driver_version()) != expected) {
+            reason = "adapter or driver changed after preflight";
+            return false;
+        }
+    }
     ID3D12Device* d = core_->device();
     auto root = core::create_d3d9_root_signature(d);
     if (!root) {
@@ -3837,6 +4124,21 @@ bool Device::initialize(D3DPRESENT_PARAMETERS& p, std::string& reason) {
     census_ = std::make_unique<FrameCensus>();
     QueryPerformanceFrequency(&census_->frequency);
     timing_ = options_.measure_methods;
+    if (options_.route_profile) {
+        if (!census_->per_list.init(d, core_->queue())) {
+            reason = "road GPU timestamps unavailable";
+            return false;
+        }
+        const auto& id = core_->adapter();
+        if (options_.warp != ((id.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0)) {
+            reason = "unexpected road adapter";
+            return false;
+        }
+        log("road-adapter",
+            std::format("vendor={:x} device={:x} software={}", id.VendorId,
+                        id.DeviceId,
+                        (id.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0));
+    }
     if (!census_->timer.init(d, core_->queue())) {
         log("d3d12-direct-gpu-timer-off", "no timestamp on this queue");
     }
@@ -3903,6 +4205,7 @@ bool Device::initialize(D3DPRESENT_PARAMETERS& p, std::string& reason) {
             return false;
         }
         void* mapped = nullptr;
+        zero_address_ = zero_buffer_->GetGPUVirtualAddress();
         if (SUCCEEDED(zero_buffer_->Map(0, nullptr, &mapped))) {
             std::memset(mapped, 0, 4096);
             zero_buffer_->Unmap(0, nullptr);
@@ -3986,6 +4289,8 @@ bool Device::create_backbuffers(std::string& reason) {
                                                 image->views[0]);
         back_[i] = std::move(image);
     }
+    if (options_.render_scale != 100)
+        start_scale();
     if (backbuffer_ == nullptr) {
         backbuffer_ = new Surface(this, back_[0]);
         backbuffer_->bind();
@@ -4026,6 +4331,8 @@ Device::~Device() {
     // presentation still names the queue.
     if (queue_) {
         (void)queue_->drain();
+        finish_draws();
+        recorder_.reset();
         queue_.reset();
     }
     if (core_) {
@@ -4058,6 +4365,7 @@ Device::~Device() {
     rebind(backbuffer_, static_cast<Surface*>(nullptr));
     rebind(swap_object_, static_cast<SwapChain*>(nullptr));
     retired_.clear();
+    scale_.reset();
     blit_temps_.clear();
     // The window is free once the swap chain and its buffers are gone.
     for (auto& b : back_) {
@@ -4082,6 +4390,10 @@ Device::~Device() {
                         summary));
     }
     port_.reset();
+    if (options_.route_clock)
+        log("d3d12-direct-road-close",
+            std::format("{} {} {}", stats_.draws, stats_.skipped_draws,
+                        stats_.refusals));
     if (options_.destroyed != nullptr && initialized_) {
         options_.destroyed(window_, options_.context);
     }
@@ -4093,7 +4405,8 @@ Device::~Device() {
 core::PsoProgramLoader warm_loader(std::shared_ptr<ProgramSource> source) {
     return [source = std::move(source)](
                const core::PsoKey& key) -> std::optional<core::PsoPrograms> {
-        if (!source || key.translator_version != sm2::kTranslatorVersion) {
+        if (!source || key.translator_version != sm2::kTranslatorVersion ||
+            key.pixel.variant == core::ProgramVariant::alpha_samples) {
             return std::nullopt;
         }
         core::PsoPrograms programs;
@@ -4196,12 +4509,14 @@ bool Device::begin_list() {
         return false;
     }
     list_ = *list;
+    if (timed_list_)
+        census_->per_list.begin(list_);
     for (auto* q : active_queries_)
         q->reopen(list_);
     ID3D12DescriptorHeap* heaps[] = {gpu_srv_heap_.Get(),
                                      gpu_sampler_heap_.Get()};
-    list_->SetDescriptorHeaps(2, heaps);
-    list_->SetGraphicsRootSignature(root_.object.Get());
+    immediate_list()->SetDescriptorHeaps(2, heaps);
+    immediate_list()->SetGraphicsRootSignature(root_.object.Get());
     pso_ = nullptr;
     bound_ = {};
     topology_ = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
@@ -4219,10 +4534,22 @@ std::optional<std::uint64_t> Device::submit_list(bool notify) {
     if (list_ == nullptr) {
         return std::nullopt;
     }
+    finish_draws();
     resources_->flush_barriers();
     for (auto* q : active_queries_)
         q->close_segment(list_);
+    auto& m = stats_.profile;
+    const bool measure = profiling();
+    if (timed_list_) {
+        census_->per_list.end(list_, pending());
+        ++m.submits;
+    }
+    RouteScope submission(measure, m.submit_ticks);
+    const auto start = measure ? cycles() : 0;
     auto fence = commands_->submit(*core_);
+    if (measure)
+        m.submit_cycles += cycles() - start;
+    submission.stop();
     list_ = nullptr;
     if (!fence) {
         log("d3d12-direct-submit-failed", core::describe(fence.error()));
@@ -4259,25 +4586,27 @@ bool Device::flush(bool wait) {
 
 void Device::retire_completed() {
     const auto done = core_->completed();
+    if (done == UINT64_MAX)
+        finish_draws(); // removal makes outstanding fences appear complete
     upload_->retire(done);
     srv_ring_.retire(done);
     while (!retired_.empty() && retired_.front().fence <= done) {
         auto& r = retired_.front();
-        if (r.image) {
-            for (const auto& v : r.image->srv) {
-                srv_pool_.release(v);
-            }
-            auto& pool = r.image->is_depth() ? dsv_pool_ : rtv_pool_;
-            for (const auto& v : r.image->views) {
-                pool.release(v);
-            }
-            for (const auto& v : r.image->srgb_views) {
-                rtv_pool_.release(v);
-            }
-        }
+        if (r.image)
+            release_views(*r.image);
         retired_.pop_front();
     }
     resources_->retire();
+}
+
+void Device::release_views(Image& image) {
+    for (auto v : image.srv)
+        srv_pool_.release(v);
+    auto& pool = image.is_depth() ? dsv_pool_ : rtv_pool_;
+    for (auto v : image.views)
+        pool.release(v);
+    for (auto v : image.srgb_views)
+        rtv_pool_.release(v);
 }
 
 void Device::retire(std::shared_ptr<Image> image) {
@@ -4285,6 +4614,15 @@ void Device::retire(std::shared_ptr<Image> image) {
         return;
     }
     Guard guard(this);
+    if (scale_) {
+        auto companion = scale_->native.extract(image.get());
+        if (companion) {
+            Retired paired;
+            paired.fence = pending();
+            paired.image = std::move(companion.mapped().backup);
+            retired_.push_back(std::move(paired));
+        }
+    }
     Retired r;
     r.fence = core_ ? core_->pending() : 0;
     r.image = std::move(image);
@@ -4293,8 +4631,53 @@ void Device::retire(std::shared_ptr<Image> image) {
 
 std::shared_ptr<Image> Device::make_image(const res::TextureDesc& desc,
                                           const char* what, HRESULT& hr) {
+    // Never switch resources from a nested allocation (for example
+    // the MSAA scratch texture inside StretchRect).
+    if (!scale_ || desc.width != params_.BackBufferWidth ||
+        desc.height != params_.BackBufferHeight ||
+        !(desc.usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL)) ||
+        desc.kind == res::TextureKind::volume ||
+        desc.kind == res::TextureKind::cube || desc.levels != 1)
+        return create_image(desc, what, hr);
+    auto native = create_image(desc, nullptr, hr);
+    if (!native) {
+        if (hr != res::kD3dErrOutOfVideoMemory && hr != E_OUTOFMEMORY)
+            return create_image(desc, what, hr);
+        stop_scale("native allocation");
+        return create_image(desc, what, hr);
+    }
+    if (native->tex->lockable()) {
+        stop_scale("lockable screen target");
+        return native;
+    }
+    try {
+        auto physical = physical_image(desc, scale_->width, scale_->height);
+        if (physical) {
+            try {
+                scale_->native.insert_or_assign(physical.get(),
+                                                Scale::Pair{physical, native});
+            } catch (const std::bad_alloc&) {
+                release_views(*physical);
+                throw;
+            }
+            ++stats_.scale_targets;
+            return physical;
+        }
+    } catch (const std::bad_alloc&) {
+        // The application can still use the original size.
+    }
+    stop_scale(what);
+    return native;
+}
+
+std::shared_ptr<Image> Device::create_image(const res::TextureDesc& desc,
+                                            const char* what, HRESULT& hr) {
     auto created = resources_->create_texture(desc);
     if (!created) {
+        if (!what) {
+            hr = created.error().result;
+            return nullptr;
+        }
         hr = resource_refusal(what, created.error());
         return nullptr;
     }
@@ -4315,6 +4698,130 @@ std::shared_ptr<Image> Device::make_image(const res::TextureDesc& desc,
     image->volume = desc.kind == res::TextureKind::volume;
     hr = D3D_OK;
     return image;
+}
+
+std::shared_ptr<Image> Device::physical_image(const res::TextureDesc& desc,
+                                              UINT w, UINT h) {
+    auto physical = desc;
+    physical.width = w;
+    physical.height = h;
+    HRESULT hr{};
+    auto image = create_image(physical, nullptr, hr);
+    if (!image || !resources_->materialise(*image->tex))
+        return {};
+    image->width = desc.width;
+    image->height = desc.height;
+    if (!target_view(*image, 0).ptr)
+        return {};
+    return image;
+}
+
+void Device::start_scale() {
+    const auto percent = options_.render_scale;
+    if (percent != 125 && percent != 150 && percent != 200)
+        return stop_scale("unsupported percentage");
+    const auto scaled = [percent](UINT x) {
+        return (x * percent + 50U) / 100U;
+    };
+    const UINT w = scaled(params_.BackBufferWidth);
+    const UINT h = scaled(params_.BackBufferHeight);
+    if (w > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+        h > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+        return stop_scale("texture extent");
+    // Reserve room for screen colour, FP16 + resolve, MSAA depth,
+    // native companions and other allocations. This is not a guarantee.
+    const auto budget = options_.warp ? options_.warp_scale_budget
+                                      : core_->local_headroom().value_or(0);
+    if (budget < 96ULL * w * h + (128ULL << 20))
+        return stop_scale("video memory budget");
+    try {
+        std::string why;
+        if (!blit_) {
+            auto pipelines = std::make_unique<BlitPipelines>();
+            if (!pipelines->init(core_->device(), why))
+                return stop_scale("blit");
+            blit_ = std::move(pipelines);
+        }
+        if (!blit_->pipeline(core_->device(), DXGI_FORMAT_B8G8R8A8_UNORM,
+                             StretchFilter::area, 1, why))
+            return stop_scale("area filter");
+        auto state = std::make_unique<Scale>();
+        state->width = w;
+        state->height = h;
+        res::TextureDesc desc;
+        desc.width = params_.BackBufferWidth;
+        desc.height = params_.BackBufferHeight;
+        desc.format = static_cast<UINT>(params_.BackBufferFormat);
+        desc.usage = D3DUSAGE_RENDERTARGET;
+        desc.device_owned = true;
+        state->frame = physical_image(desc, w, h);
+        if (!state->frame)
+            return stop_scale("screen target");
+        scale_ = std::move(state);
+        if (!shader_view(*scale_->frame, false).ptr)
+            return stop_scale("screen view");
+        log("d3d12-direct-scale",
+            std::format("percent={} pixels={}x{}", percent, w, h));
+        stats_.render_scale = percent;
+        ++stats_.scale_targets;
+    } catch (const std::bad_alloc&) {
+        stop_scale("allocation");
+    }
+}
+
+void Device::finish_scale() {
+    if (!scale_ || scale_->reduced || !list_ || !usable())
+        return;
+    auto& src = *scale_->frame;
+    auto& dst = *back_[swap_->current_index()];
+    if (SUCCEEDED(stretch_draw(src, 0, 0, src.whole(), dst, 0, dst.whole(),
+                               StretchFilter::area))) {
+        scale_->reduced = true;
+        ++stats_.scale_reductions;
+    } else {
+        stop_scale("reduction");
+    }
+}
+
+void Device::stop_scale(const char* reason) {
+    ++stats_.scale_fallbacks;
+    stats_.render_scale = 100;
+    log("d3d12-direct-scale", std::format("percent=100 fallback={}", reason));
+    if (!scale_)
+        return;
+    auto state = std::move(scale_);
+    // Preserve completed colour before switching all targets together.
+    // Depth and multisample history cannot be resampled as native depth.
+    if (list_ && usable()) {
+        auto& frame = *state->frame;
+        if (!state->reduced && frame.tex->written(0)) {
+            auto& dst = *back_[swap_->current_index()];
+            (void)stretch_draw(frame, 0, 0, frame.whole(), dst, 0, dst.whole(),
+                               StretchFilter::linear);
+        }
+        for (auto& item : state->native) {
+            const auto live = item.second.target.lock();
+            auto& native = item.second.backup;
+            if (live && !live->is_depth() && live->samples == 1 &&
+                live->tex->written(0))
+                (void)stretch_draw(*live, 0, 0, live->whole(), *native, 0,
+                                   native->whole(), StretchFilter::linear);
+        }
+    }
+    for (auto& item : state->native) {
+        auto& pair = item.second;
+        if (auto live = pair.target.lock())
+            std::swap(*live, *pair.backup);
+        retire(std::move(pair.backup));
+    }
+    retire(std::move(state->frame));
+    if (list_ && usable() && flush(true)) {
+        // Texture destruction defers the resource itself to the next
+        // signal. Release that memory before retrying a native allocation.
+        if (core_->wait_idle())
+            retire_completed();
+    }
+    targets_dirty_ = textures_dirty_ = viewport_dirty_ = pso_dirty_ = true;
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE Device::target_view(Image& image, UINT sub,
@@ -4417,7 +4924,7 @@ bool Device::transition(Image& image, UINT sub, D3D12_RESOURCE_STATES state) {
     b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     b.Transition.StateBefore = image.swap_state;
     b.Transition.StateAfter = state;
-    list_->ResourceBarrier(1, &b);
+    immediate_list()->ResourceBarrier(1, &b);
     image.swap_state = state;
     ++own_barriers_;
     return true;
@@ -4526,8 +5033,13 @@ void Device::settle(const char* from) {
 HRESULT Device::present_frame(const RECT* source, const RECT* dest, HWND window,
                               const RGNDATA* dirty) {
     PresentOutcome outcome;
-    if (options_.overlay && !queue_ && usable())
+    if (options_.overlay && !queue_ && usable()) {
+        if (options_.render_scale != 100) {
+            Guard guard(this, false);
+            finish_scale();
+        }
         options_.overlay(window_, last_present_, options_.context);
+    }
     HRESULT result = D3D_OK;
     {
         // The frame census separates Present (including pacing) from
@@ -4571,6 +5083,13 @@ HRESULT Device::present_locked(const RECT* source, const RECT* dest,
     if (list_ == nullptr && !begin_list()) {
         return D3DERR_DEVICELOST;
     }
+    if (scale_) {
+        finish_scale();
+        if (!list_)
+            return D3DERR_DEVICELOST;
+        if (scale_)
+            scale_->reduced = false;
+    }
     Image& shown = *back_[swap_->current_index()];
     if (gamma_exponent_ != 1.0F) {
         const RECT whole{0, 0, static_cast<LONG>(shown.width),
@@ -4585,8 +5104,31 @@ HRESULT Device::present_locked(const RECT* source, const RECT* dest,
     (void)transition(shown, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                      D3D12_RESOURCE_STATE_PRESENT);
     barriers_now();
-    census_->timer.end(list_, pending());
+    census_->timer.end(immediate_list(), pending());
     const auto fence = submit_list(true);
+    if (options_.route_clock && route_start_.QuadPart) {
+        LARGE_INTEGER end{};
+        QueryPerformanceCounter(&end);
+        stats_.route.elapsed += end.QuadPart - route_start_.QuadPart;
+        route_start_ = {};
+        if (options_.route_profile) {
+            timed_list_ = false;
+            auto& m = stats_.profile;
+            m.cycles += cycles() - cycle_start_;
+            m.cpu_100ns += thread_time() - cpu_start_;
+            m.fences += core_->cpu_waits() - waits_start_;
+            m.fence_ticks += core_->fence_wait_ticks() - fence_start_;
+            if (recorder_) {
+                m.full += recorder_->full() - full_start_;
+                const auto waits = recorder_->waits();
+                m.pending_waits += waits.pending - recorder_start_.pending;
+                m.event_calls += waits.events - recorder_start_.events;
+                m.wait_ticks += waits.ticks - recorder_start_.ticks;
+            }
+            if (!queue_ || !queue_->on_consumer())
+                ++m.errors;
+        }
+    }
     if (!fence) {
         census_->timer.cancel();
         capture_pending_ = false;
@@ -4753,6 +5295,8 @@ FrameCounters Device::census_totals() const {
     FrameCounters c;
     const auto& r = resources_->stats();
     c.draws = stats_.draws;
+    c.alpha_samples = stats_.alpha_sample_draws;
+    c.alpha_fallback = stats_.alpha_sample_fallbacks;
     c.skipped = stats_.skipped_draws;
     c.refusals = stats_.refusals;
     c.pipelines = stats_.pipelines_created;
@@ -4833,7 +5377,7 @@ void Device::capture_if_requested(Image& shown) {
     dst.pResource = capture_buffer_.Get();
     dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     dst.PlacedFootprint = fp;
-    list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    immediate_list()->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     capture_width_ = fp.Footprint.Width;
     capture_height_ = rows;
     capture_pitch_ = fp.Footprint.RowPitch;
@@ -4865,6 +5409,11 @@ void Device::finish_capture(std::uint64_t fence) {
 void Device::census_frame(double interval_us) {
     auto& c = *census_;
     double gpu_us = 0.0; // of the frames ended since the last presentation
+    if (options_.route_profile)
+        c.per_list.collect(core_->completed(), [&](double us) {
+            stats_.profile.gpu_us += us;
+            ++stats_.profile.gpu_lists;
+        });
     c.timer.collect(core_->completed(), [&](double us) {
         c.block.add_gpu(us);
         gpu_us += us;
@@ -4907,6 +5456,9 @@ void Device::census_frame(double interval_us) {
     d.readbacks = now.readbacks - c.start.readbacks;
     d.stretch_draws = now.stretch_draws - c.start.stretch_draws;
     d.hazards = now.hazards - c.start.hazards;
+    d.alpha_samples = now.alpha_samples - c.start.alpha_samples;
+    d.alpha_fallback = now.alpha_fallback - c.start.alpha_fallback;
+    d.alpha_enabled = alpha_samples_;
     log("d3d12-direct-census",
         c.block.take_line(c.blocks, d, resources_->ledger().total() / 1024,
                           resources_->stats().video_bytes >> 20));
@@ -4968,6 +5520,7 @@ HRESULT Device::check_reset(D3DPRESENT_PARAMETERS* p) {
 
 HRESULT Device::reset_device(D3DPRESENT_PARAMETERS* p) {
     Guard guard(this);
+    finish_draws();
     // The device lets go of every object it holds: a resource the
     // application released is then really gone before the D3D9 rule is
     // checked (no D3DPOOL_DEFAULT resource alive).
@@ -5000,6 +5553,13 @@ HRESULT Device::reset_device(D3DPRESENT_PARAMETERS* p) {
         p->BackBufferHeight = std::max<LONG>(1, client.bottom - client.top);
     }
     p->BackBufferCount = 1;
+    if (scale_) {
+        // Reset succeeded, so only device-owned targets can remain.
+        rebind(auto_depth_, static_cast<Surface*>(nullptr));
+        release_views(*scale_->frame);
+        scale_.reset();
+        stats_.render_scale = 100;
+    }
     // Drop every reference to the buffers before resizing.
     for (auto& b : back_) {
         if (b) {
@@ -5418,6 +5978,18 @@ HRESULT STDMETHODCALLTYPE Device::UpdateTexture(IDirect3DBaseTexture9* source,
 HRESULT Device::copy_level(Image& source, UINT source_level, UINT source_face,
                            Image& dest, UINT dest_level, UINT dest_face,
                            const char* what) {
+    if (scale_ && dest.enlarged()) {
+        const auto it = scale_->native.find(&dest);
+        if (it == scale_->native.end() || dest.is_depth())
+            return D3DERR_INVALIDCALL;
+        auto& native = *it->second.backup;
+        const auto hr =
+            copy_level(source, source_level, source_face, native, 0, 0, what);
+        if (FAILED(hr))
+            return hr;
+        return stretch_draw(native, 0, 0, native.whole(), dest, 0, dest.whole(),
+                            StretchFilter::point);
+    }
     // The source lives in CPU memory (SYSTEMMEM): its lock gives its bytes
     // without GPU work; the destination receives them as an upload of the
     // resource layer, recorded in call order.
@@ -5488,7 +6060,7 @@ HRESULT Device::readback(Image& source, UINT sub, Image& dest, UINT dest_sub) {
     dst.pResource = buffer.Get();
     dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     dst.PlacedFootprint = fp;
-    list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    immediate_list()->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     (void)transition(source, sub, before);
     touch_states();
     ++stats_.readbacks;
@@ -5539,8 +6111,22 @@ HRESULT STDMETHODCALLTYPE Device::GetRenderTargetData(IDirect3DSurface9* target,
         refuse("GetRenderTargetData mismatch");
         return D3DERR_INVALIDCALL;
     }
-    if (!si.tex) {
-        return readback(si, 0, di, d->sub());
+    auto* read_source = &si;
+    if (scale_ && si.enlarged()) {
+        const auto it = scale_->native.find(&si);
+        if (&si == scale_->frame.get())
+            read_source = back_[swap_->current_index()].get();
+        else if (it != scale_->native.end() && !si.is_depth())
+            read_source = it->second.backup.get();
+        else
+            return D3DERR_INVALIDCALL;
+        const auto hr = stretch_draw(si, 0, 0, si.whole(), *read_source, 0,
+                                     read_source->whole(), StretchFilter::area);
+        if (FAILED(hr))
+            return hr;
+    }
+    if (!read_source->tex) {
+        return readback(*read_source, 0, di, d->sub());
     }
     // A render target of the resource layer: its synchronous read back
     // (counted).
@@ -5549,7 +6135,8 @@ HRESULT STDMETHODCALLTYPE Device::GetRenderTargetData(IDirect3DSurface9* target,
         return resource_refusal("GetRenderTargetData", out.error());
     }
     const res::Box box{0, 0, 0, di.width, di.height, 1};
-    auto read = resources_->read_back(*si.tex, s->sub(), box, out->bits,
+    auto read =
+        resources_->read_back(*read_source->tex, s->sub(), box, out->bits,
                                       out->row_pitch, out->slice_pitch);
     (void)di.tex->unlock(d->level(), d->face());
     touch_states();
@@ -5589,10 +6176,12 @@ HRESULT STDMETHODCALLTYPE Device::StretchRect(IDirect3DSurface9* source,
     const UINT sh = si.level_height(s->level());
     const UINT dw = di.level_width(d->level());
     const UINT dh = di.level_height(d->level());
-    const RECT sr = source_rect != nullptr ? *source_rect
+    RECT sr = source_rect != nullptr
+                  ? *source_rect
                                            : RECT{0, 0, static_cast<LONG>(sw),
                                                   static_cast<LONG>(sh)};
-    const RECT dr = dest_rect != nullptr ? *dest_rect
+    RECT dr = dest_rect != nullptr
+                  ? *dest_rect
                                          : RECT{0, 0, static_cast<LONG>(dw),
                                                 static_cast<LONG>(dh)};
     if (!stretch_rect_valid(sr, sw, sh) || !stretch_rect_valid(dr, dw, dh)) {
@@ -5612,13 +6201,20 @@ HRESULT STDMETHODCALLTYPE Device::StretchRect(IDirect3DSurface9* source,
     c.dest_depth = di.is_depth();
     c.source_samples = si.samples;
     c.dest_samples = di.samples;
-    c.same_extent = sr.right - sr.left == dr.right - dr.left &&
-                    sr.bottom - sr.top == dr.bottom - dr.top;
     c.whole = sw == dw && sh == dh && sr.left == 0 && sr.top == 0 &&
               static_cast<UINT>(sr.right) == sw &&
               static_cast<UINT>(sr.bottom) == sh && dr.left == 0 &&
               dr.top == 0 && static_cast<UINT>(dr.right) == dw &&
               static_cast<UINT>(dr.bottom) == dh;
+    if (scale_) {
+        sr = si.pixels(sr);
+        dr = di.pixels(dr);
+        c.whole = c.whole &&
+                  si.pixels_x(s->level()) == di.pixels_x(d->level()) &&
+                  si.pixels_y(s->level()) == di.pixels_y(d->level());
+    }
+    c.same_extent = sr.right - sr.left == dr.right - dr.left &&
+                    sr.bottom - sr.top == dr.bottom - dr.top;
     c.same_resource_format = si.format->resource == di.format->resource;
     c.same_target_format = si.format->target == di.format->target;
     const auto path = stretch_path(c);
@@ -5631,8 +6227,8 @@ HRESULT STDMETHODCALLTYPE Device::StretchRect(IDirect3DSurface9* source,
         (void)transition(si, ssub, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
         (void)transition(di, dsub, D3D12_RESOURCE_STATE_RESOLVE_DEST);
         barriers_now();
-        list_->ResolveSubresource(di.resource(), dsub, si.resource(), ssub,
-                                  di.format->target);
+        immediate_list()->ResolveSubresource(di.resource(), dsub, si.resource(),
+                                             ssub, di.format->target);
         touch_states();
         targets_dirty_ = true;
         return D3D_OK;
@@ -5651,7 +6247,7 @@ HRESULT STDMETHODCALLTYPE Device::StretchRect(IDirect3DSurface9* source,
             return D3DERR_INVALIDCALL;
         barriers_now();
         if (si.samples > 1 || si.is_depth()) {
-            list_->CopyResource(di.resource(), si.resource());
+            immediate_list()->CopyResource(di.resource(), si.resource());
         } else {
             D3D12_TEXTURE_COPY_LOCATION src{};
             src.pResource = si.resource();
@@ -5664,8 +6260,9 @@ HRESULT STDMETHODCALLTYPE Device::StretchRect(IDirect3DSurface9* source,
             const D3D12_BOX box{
                 static_cast<UINT>(sr.left),  static_cast<UINT>(sr.top),    0,
                 static_cast<UINT>(sr.right), static_cast<UINT>(sr.bottom), 1};
-            list_->CopyTextureRegion(&dst, static_cast<UINT>(dr.left),
-                                     static_cast<UINT>(dr.top), 0, &src, &box);
+            immediate_list()->CopyTextureRegion(
+                &dst, static_cast<UINT>(dr.left), static_cast<UINT>(dr.top), 0,
+                &src, &box);
         }
         touch_states();
         targets_dirty_ = true;
@@ -5708,8 +6305,8 @@ HRESULT Device::stretch_draw(Image& si, UINT level, UINT ssub, const RECT& sr,
     const RECT rect = sr;
     const bool direct = si.tex && !si.cube && si.samples == 1 && level == 0;
     if (!direct) {
-        const UINT w = si.level_width(level);
-        const UINT h = si.level_height(level);
+        const UINT w = si.pixels_x(level);
+        const UINT h = si.pixels_y(level);
         auto temp = blit_temp(si.d3d9, w, h);
         if (!temp) {
             return D3DERR_OUTOFVIDEOMEMORY;
@@ -5719,8 +6316,8 @@ HRESULT Device::stretch_draw(Image& si, UINT level, UINT ssub, const RECT& sr,
             (void)transition(si, ssub, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
             (void)transition(*temp, 0, D3D12_RESOURCE_STATE_RESOLVE_DEST);
             barriers_now();
-            list_->ResolveSubresource(temp->resource(), 0, si.resource(), ssub,
-                                      si.format->target);
+            immediate_list()->ResolveSubresource(
+                temp->resource(), 0, si.resource(), ssub, si.format->target);
         } else {
             (void)transition(si, ssub, D3D12_RESOURCE_STATE_COPY_SOURCE);
             barriers_now();
@@ -5732,7 +6329,7 @@ HRESULT Device::stretch_draw(Image& si, UINT level, UINT ssub, const RECT& sr,
             dst.pResource = temp->resource();
             dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             dst.SubresourceIndex = 0;
-            list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            immediate_list()->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
         }
         sampled = temp.get();
     }
@@ -5768,15 +6365,21 @@ HRESULT Device::stretch_draw(Image& si, UINT level, UINT ssub, const RECT& sr,
     (void)transition(di, dsub, D3D12_RESOURCE_STATE_RENDER_TARGET);
     barriers_now();
     const auto c =
-        blit_constants(rect, sampled->level_width(0), sampled->level_height(0));
-    const float constants[5] = {c.u0, c.v0, c.du, c.dv, gamma};
-    list_->SetGraphicsRootSignature(blit_->root());
-    list_->SetPipelineState(pso);
-    list_->SetGraphicsRootDescriptorTable(
+        blit_constants(rect, sampled->pixels_x(), sampled->pixels_y());
+    float constants[5] = {c.u0, c.v0, c.du, c.dv, gamma};
+    if (filter == StretchFilter::area) {
+        constants[0] = static_cast<float>(sampled->pixels_x());
+        constants[1] = static_cast<float>(sampled->pixels_y());
+        constants[2] = static_cast<float>(di.pixels_x());
+        constants[3] = static_cast<float>(di.pixels_y());
+    }
+    immediate_list()->SetGraphicsRootSignature(blit_->root());
+    immediate_list()->SetPipelineState(pso);
+    immediate_list()->SetGraphicsRootDescriptorTable(
         0, {gpu_srv_heap_->GetGPUDescriptorHandleForHeapStart().ptr +
             *slot * srv_increment_});
-    list_->SetGraphicsRoot32BitConstants(1, 5, constants, 0);
-    list_->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    immediate_list()->SetGraphicsRoot32BitConstants(1, 5, constants, 0);
+    immediate_list()->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
     const D3D12_VIEWPORT viewport{static_cast<float>(dr.left),
                                   static_cast<float>(dr.top),
                                   static_cast<float>(dr.right - dr.left),
@@ -5784,13 +6387,14 @@ HRESULT Device::stretch_draw(Image& si, UINT level, UINT ssub, const RECT& sr,
                                   0.0F,
                                   1.0F};
     const D3D12_RECT scissor{dr.left, dr.top, dr.right, dr.bottom};
-    list_->RSSetViewports(1, &viewport);
-    list_->RSSetScissorRects(1, &scissor);
-    list_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    list_->DrawInstanced(3, 1, 0, 0);
+    immediate_list()->RSSetViewports(1, &viewport);
+    immediate_list()->RSSetScissorRects(1, &scissor);
+    immediate_list()->IASetPrimitiveTopology(
+        D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    immediate_list()->DrawInstanced(3, 1, 0, 0);
     ++stats_.stretch_draws;
     // Everything the device bound on the list is to be bound again.
-    list_->SetGraphicsRootSignature(root_.object.Get());
+    immediate_list()->SetGraphicsRootSignature(root_.object.Get());
     pso_ = nullptr;
     bound_ = {};
     topology_ = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
@@ -5860,7 +6464,13 @@ HRESULT STDMETHODCALLTYPE Device::ColorFill(IDirect3DSurface9* surface,
                         static_cast<float>((colour >> 8) & 0xff) / 255.0F,
                         static_cast<float>(colour & 0xff) / 255.0F,
                         static_cast<float>((colour >> 24) & 0xff) / 255.0F};
-    list_->ClearRenderTargetView(view, c, rect != nullptr ? 1U : 0U, rect);
+    RECT physical;
+    if (scale_ && rect) {
+        physical = i.pixels(*rect);
+        rect = &physical;
+    }
+    immediate_list()->ClearRenderTargetView(view, c, rect != nullptr ? 1U : 0U,
+                                            rect);
     touch_states();
     return D3D_OK;
 }
@@ -5970,7 +6580,7 @@ bool Device::bind_targets() {
         }
     }
     barriers_now();
-    list_->OMSetRenderTargets(count, views.data(), FALSE,
+    immediate_list()->OMSetRenderTargets(count, views.data(), FALSE,
                               depth.ptr != 0 ? &depth : nullptr);
     targets_dirty_ = false;
     bound_srgb_ = srgb;
@@ -5987,6 +6597,9 @@ bool Device::want_depth() const {
     }
     const Image& t = resolve(*targets_[0]);
     const Image& d = *depth_->image();
+    if (scale_ && t.enlarged() != d.enlarged() &&
+        rs_[D3DRS_ZENABLE] == D3DZB_FALSE && !rs_[D3DRS_STENCILENABLE])
+        return false;
     const bool same = t.level_width(targets_[0]->level()) == d.width &&
                       t.level_height(targets_[0]->level()) == d.height &&
                       t.samples == d.samples;
@@ -5998,6 +6611,25 @@ HRESULT STDMETHODCALLTYPE Device::Clear(DWORD count, const D3DRECT* rects,
                                         DWORD flags, D3DCOLOR colour, float z,
                                         DWORD stencil) {
     Guard guard(this);
+    if (options_.route_profile) {
+        if (!queue_ || !queue_->on_consumer() || profiling() || !list_)
+            ++stats_.profile.errors;
+        ++profile_frame_;
+        timed_list_ = profile_frame_ > DirectOptions::profile_warmup &&
+                      profile_frame_ <= DirectOptions::profile_warmup +
+                                            DirectOptions::profile_frames;
+        if (timed_list_ && list_)
+            census_->per_list.begin(immediate_list());
+        waits_start_ = core_->cpu_waits();
+        fence_start_ = core_->fence_wait_ticks();
+        full_start_ = recorder_ ? recorder_->full() : 0;
+        if (recorder_)
+            recorder_start_ = recorder_->waits();
+        cpu_start_ = thread_time();
+        cycle_start_ = cycles();
+    }
+    if (options_.route_clock)
+        QueryPerformanceCounter(&route_start_);
     if (lost_ != Lost::none) {
         return D3D_OK; // D3D9: nothing is drawn while the device is lost
     }
@@ -6037,6 +6669,11 @@ HRESULT STDMETHODCALLTYPE Device::Clear(DWORD count, const D3DRECT* rects,
     if (list.empty()) {
         return D3D_OK;
     }
+    if (scale_ && targets_[0]) {
+        const auto& t = resolve(*targets_[0]);
+        for (auto& r : list)
+            r = t.pixels(r);
+    }
     const auto n = static_cast<UINT>(list.size());
     if ((flags & D3DCLEAR_TARGET) != 0) {
         const float c[4] = {static_cast<float>((colour >> 16) & 0xff) / 255.0F,
@@ -6048,7 +6685,7 @@ HRESULT STDMETHODCALLTYPE Device::Clear(DWORD count, const D3DRECT* rects,
                 break;
             }
             Image& image = resolve(*t);
-            list_->ClearRenderTargetView(
+            immediate_list()->ClearRenderTargetView(
                 target_view(image, t->backbuffer() ? 0 : t->sub(), bound_srgb_),
                 c, n, list.data());
         }
@@ -6070,9 +6707,9 @@ HRESULT STDMETHODCALLTYPE Device::Clear(DWORD count, const D3DRECT* rects,
         if (view.ptr != 0 && transition(image, depth_->sub(),
                                         D3D12_RESOURCE_STATE_DEPTH_WRITE)) {
             barriers_now();
-            list_->ClearDepthStencilView(view, f, std::clamp(z, 0.0F, 1.0F),
-                                         static_cast<UINT8>(stencil), n,
-                                         list.data());
+            immediate_list()->ClearDepthStencilView(
+                view, f, std::clamp(z, 0.0F, 1.0F), static_cast<UINT8>(stencil),
+                n, list.data());
         }
     }
     return D3D_OK;
@@ -6095,6 +6732,7 @@ HRESULT STDMETHODCALLTYPE Device::SetViewport(const D3DVIEWPORT9* viewport) {
 HRESULT STDMETHODCALLTYPE Device::SetRenderState(D3DRENDERSTATETYPE state,
                                                  DWORD value) {
     Guard guard(this);
+    RouteScope scope(options_.route_detail, stats_.route.state);
     const auto index = static_cast<std::size_t>(state);
     if (index >= kRenderStateCount) {
         return D3DERR_INVALIDCALL;
@@ -6147,6 +6785,7 @@ HRESULT STDMETHODCALLTYPE Device::SetSamplerState(DWORD sampler,
                                                   D3DSAMPLERSTATETYPE type,
                                                   DWORD value) {
     Guard guard(this);
+    RouteScope scope(options_.route_detail, stats_.route.state);
     if (sampler >= D3DVERTEXTEXTURESAMPLER0 &&
         sampler <= D3DVERTEXTEXTURESAMPLER3) {
         return D3D_OK; // vertex samplers: no vertex texture is accepted
@@ -6192,6 +6831,7 @@ HRESULT STDMETHODCALLTYPE Device::GetTexture(DWORD stage,
 HRESULT STDMETHODCALLTYPE Device::SetTexture(DWORD stage,
                                              IDirect3DBaseTexture9* texture) {
     Guard guard(this);
+    RouteScope scope(options_.route_detail, stats_.route.state);
     if (stage >= D3DVERTEXTEXTURESAMPLER0 &&
         stage <= D3DVERTEXTEXTURESAMPLER3) {
         if (texture != nullptr) {
@@ -6561,6 +7201,7 @@ Device::SetPixelShader(IDirect3DPixelShader9* shader) {
 HRESULT STDMETHODCALLTYPE Device::SetStreamSource(
     UINT stream, IDirect3DVertexBuffer9* buffer, UINT offset, UINT stride) {
     Guard guard(this);
+    RouteScope scope(options_.route_detail, stats_.route.state);
     if (stream >= 16) {
         return D3DERR_INVALIDCALL;
     }
@@ -6651,7 +7292,7 @@ void Device::set_vertex_buffers(UINT count,
         std::memcmp(views, bound_.vertex.data(), bytes) == 0) {
         return;
     }
-    list_->IASetVertexBuffers(0, count, views);
+    record_vertices(0, count, views);
     std::memcpy(bound_.vertex.data(), views, bytes);
     bound_.vertex_count = std::max(bound_.vertex_count, count);
 }
@@ -6660,14 +7301,16 @@ void Device::set_index_buffer(const D3D12_INDEX_BUFFER_VIEW& view) {
     static_assert(
         std::has_unique_object_representations_v<D3D12_INDEX_BUFFER_VIEW>);
     if (std::memcmp(&view, &bound_.index, sizeof(view)) != 0) {
-        list_->IASetIndexBuffer(&view);
+        record([view](auto* cmd) { cmd->IASetIndexBuffer(&view); });
         bound_.index = view;
     }
 }
 
 void Device::set_constants(UINT parameter, D3D12_GPU_VIRTUAL_ADDRESS address) {
     if (bound_.constants[parameter] != address) {
-        list_->SetGraphicsRootConstantBufferView(parameter, address);
+        record([parameter, address](auto* cmd) {
+            cmd->SetGraphicsRootConstantBufferView(parameter, address);
+        });
         bound_.constants[parameter] = address;
     }
 }
@@ -6827,8 +7470,9 @@ bool Device::room_for_draw(std::uint64_t extra) {
     return true;
 }
 
-std::expected<void, std::string> Device::prepare_draw(const DrawShape& shape,
-                                                      Converted& converted) {
+std::expected<void, std::string> Device::bind_pipeline(const DrawShape& shape) {
+    // A failure can leave only some of the bindings established.
+    bound_.reusable = false;
     if (declaration_ == nullptr) {
         return std::unexpected(std::string("draw without declaration"));
     }
@@ -6907,8 +7551,35 @@ std::expected<void, std::string> Device::prepare_draw(const DrawShape& shape,
     if (!load_variant(vp, vv, true) || !load_variant(pp, pv, false)) {
         return std::unexpected(std::string("program variant"));
     }
+    // Load the ordinary variant first. Even a failed PSO below can then
+    // retry this very draw before recording any pipeline or draw command.
+    bound_.alpha_candidate =
+        alpha_samples_ && pv == core::ProgramVariant::alpha &&
+        !rs_[D3DRS_ALPHABLENDENABLE] && resolve(*targets_[0]).samples > 1;
+    std::vector<std::byte>* sample_code = nullptr;
+    if (bound_.alpha_candidate) {
+        constexpr auto sampled = core::ProgramVariant::alpha_samples;
+        const auto id = (std::uint32_t(shadows) << 8) | std::uint32_t(sampled);
+        auto [it, first] = pp.shadow_dxil.try_emplace(id);
+        if (first) {
+            try {
+                if (!options_.warp || !options_.warp_fail_alpha_samples)
+                    it->second = compile_alpha_samples(pp, fixed, shadows);
+            } catch (const std::exception&) {
+                // Empty also remembers a failed translation or allocation.
+            }
+            if (it->second.empty())
+                log("d3d12-direct-alpha-fallback", "reason=compile");
+            else
+                ++stats_.variants_loaded;
+        }
+        if (!it->second.empty())
+            sample_code = &it->second;
+    }
+    const auto selected =
+        sample_code ? core::ProgramVariant::alpha_samples : pv;
     if (pso_dirty_ || pso_topology_type_ != shape.topology_type ||
-        pso_vertex_variant_ != vv || pso_pixel_variant_ != pv ||
+        pso_vertex_variant_ != vv || pso_pixel_variant_ != selected ||
         pso_ == nullptr) {
         TargetFormats tf;
         const bool srgb = rs_[D3DRS_SRGBWRITEENABLE] != 0;
@@ -6940,7 +7611,7 @@ std::expected<void, std::string> Device::prepare_draw(const DrawShape& shape,
         key.state.elements = std::move(layout);
         key.translator_version = sm2::kTranslatorVersion;
         key.vertex = {vp.sha256, sprite ? core::ProgramVariant::sprite : vv};
-        key.pixel = {pp.sha256, pv, shadows};
+        key.pixel = {pp.sha256, selected, shadows};
         key.state.elements = declaration_->elements();
         for (auto& e : key.state.elements) {
             const auto stream = e.stream < 16
@@ -6978,7 +7649,8 @@ std::expected<void, std::string> Device::prepare_draw(const DrawShape& shape,
             core::fill_pipeline_desc(
                 key.state, root_.object.Get(),
                 vp.dxil[static_cast<std::size_t>(vv)],
-                shadows ? pp.shadow_dxil.at(shadow_key)
+                sample_code ? *sample_code
+                : shadows   ? pp.shadow_dxil.at(shadow_key)
                         : pp.dxil[static_cast<std::size_t>(pv)],
                 elements, desc);
             if (sprite)
@@ -6988,7 +7660,7 @@ std::expected<void, std::string> Device::prepare_draw(const DrawShape& shape,
             LARGE_INTEGER t1{};
             LARGE_INTEGER frequency{};
             QueryPerformanceCounter(&t0);
-            if (pso_cache_) {
+            if (pso_cache_ && !sample_code) {
                 auto got = pso_cache_->get(key, desc);
                 if (!got) {
                     return std::unexpected("pipeline " +
@@ -6999,6 +7671,12 @@ std::expected<void, std::string> Device::prepare_draw(const DrawShape& shape,
                 const HRESULT hr = core_->device()->CreateGraphicsPipelineState(
                     &desc, IID_PPV_ARGS(&created));
                 if (FAILED(hr)) {
+                    if (sample_code) {
+                        sample_code->clear();
+                        log("d3d12-direct-alpha-fallback",
+                            "reason=pipeline " + hr_text(hr));
+                        return bind_pipeline(shape);
+                    }
                     return std::unexpected("pipeline " + hr_text(hr));
                 }
             }
@@ -7018,13 +7696,13 @@ std::expected<void, std::string> Device::prepare_draw(const DrawShape& shape,
             memo.pso = pso;
         }
         if (pso != pso_) {
-            list_->SetPipelineState(pso);
+            record([pso](auto* cmd) { cmd->SetPipelineState(pso); });
             pso_ = pso;
         }
         pso_dirty_ = false;
         pso_topology_type_ = shape.topology_type;
         pso_vertex_variant_ = vv;
-        pso_pixel_variant_ = pv;
+        pso_pixel_variant_ = selected;
     }
     if (depth_bound_ != want_depth() ||
         bound_srgb_ != (rs_[D3DRS_SRGBWRITEENABLE] != 0)) {
@@ -7033,6 +7711,7 @@ std::expected<void, std::string> Device::prepare_draw(const DrawShape& shape,
     if (targets_dirty_ && !bind_targets()) {
         return std::unexpected(std::string("target views"));
     }
+    RouteScope descriptors(options_.route_detail, stats_.route.descriptors);
     // Textures of the pixel program: sRGB or linear view by SRGBTEXTURE,
     // shader resource state for all their subresources. An image bound as a
     // target of this draw is not sampled (null view, counted): D3D9 leaves
@@ -7091,9 +7770,10 @@ std::expected<void, std::string> Device::prepare_draw(const DrawShape& shape,
         core_->device()->CopyDescriptors(
             1, &dest, &views, views, sources.data(), nullptr,
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        list_->SetGraphicsRootDescriptorTable(
-            core::kRootPixelTextures,
-            {gpu_base.ptr + *offset * srv_increment_});
+        record([ptr = gpu_base.ptr + *offset * srv_increment_](auto* cmd) {
+            cmd->SetGraphicsRootDescriptorTable(core::kRootPixelTextures,
+                                                {ptr});
+        });
         ++stats_.view_tables;
         textures_dirty_ = false;
     }
@@ -7124,7 +7804,7 @@ std::expected<void, std::string> Device::prepare_draw(const DrawShape& shape,
                 (void)core_->wait_idle();
                 sampler_blocks_.clear();
                 sampler_contents_.clear();
-                return prepare_draw(shape, converted);
+                return bind_pipeline(shape);
             }
             block = static_cast<UINT>(sampler_contents_.size());
             sampler_contents_.push_back(descs);
@@ -7140,28 +7820,51 @@ std::expected<void, std::string> Device::prepare_draw(const DrawShape& shape,
         const auto gpu =
             gpu_sampler_heap_->GetGPUDescriptorHandleForHeapStart();
         if (block != bound_.sampler_block) {
-            list_->SetGraphicsRootDescriptorTable(
-                core::kRootPixelSamplers,
-                {gpu.ptr +
-                 static_cast<UINT64>(block) * 16 * sampler_increment_});
+            const auto ptr =
+                gpu.ptr + static_cast<UINT64>(block) * 16 * sampler_increment_;
+            record([ptr](auto* cmd) {
+                cmd->SetGraphicsRootDescriptorTable(core::kRootPixelSamplers,
+                                                    {ptr});
+            });
             bound_.sampler_block = block;
         }
         samplers_dirty_ = false;
     }
     bound_shadow_mask_ = shadows;
     bound_sampler_mask_ = mask;
+    descriptors.stop();
+    bound_.vertex_registers = vp.constants_used;
+    bound_.pixel_registers = pp.constants_used;
+    bound_.fixed = fixed;
+    // Fixed function and depth-only draws must recheck their eligibility.
+    bound_.reusable = !fixed && !masked;
+    return {};
+}
+
+std::expected<void, std::string> Device::prepare_draw(const DrawShape& shape,
+                                                      Converted& converted) {
+    // ListBindings is cleared with the list and after a stretch draw.
+    // Reuse only the static validation and bindings. Every draw still
+    // consumes its own constants, viewport, dynamic state and streams.
+    if (!bound_.reusable || pso_dirty_ || targets_dirty_ || textures_dirty_ ||
+        samplers_dirty_ || pso_topology_type_ != shape.topology_type) {
+        if (auto result = bind_pipeline(shape); !result) {
+            return result;
+        }
+    }
+    RouteScope upload(options_.route_detail, stats_.route.upload);
     // Constants and fixed state.
     const auto before = upload_->constant_uploads();
-    auto vsc =
-        upload_->upload_constants(*core_, vs_constants_, vp.constants_used);
-    auto psc =
-        upload_->upload_constants(*core_, ps_constants_, pp.constants_used);
+    auto vsc = upload_->upload_constants(*core_, vs_constants_,
+                                         bound_.vertex_registers);
+    auto psc = upload_->upload_constants(*core_, ps_constants_,
+                                         bound_.pixel_registers);
     if (!vsc || !psc) {
         return std::unexpected(std::string("constant upload"));
     }
     open_upload_ += (upload_->constant_uploads() - before) * 4096;
-    const auto zero = zero_buffer_->GetGPUVirtualAddress();
-    if (fixed) {
+    const auto zero = zero_address_;
+    if (bound_.fixed) {
         const auto c = fixed_vertex_constants(
             transform(D3DTS_WORLD), transform(D3DTS_VIEW),
             transform(D3DTS_PROJECTION), viewport_);
@@ -7190,14 +7893,14 @@ std::expected<void, std::string> Device::prepare_draw(const DrawShape& shape,
         fixed_dirty_ = false;
     }
     set_constants(core::kRootFixedState, fixed_address_);
+    upload.stop();
     if (viewport_dirty_) {
-        const D3D12_VIEWPORT vp12{static_cast<float>(viewport_.X),
+        D3D12_VIEWPORT vp12{static_cast<float>(viewport_.X),
                                   static_cast<float>(viewport_.Y),
                                   static_cast<float>(viewport_.Width),
                                   static_cast<float>(viewport_.Height),
                                   viewport_.MinZ,
                                   viewport_.MaxZ};
-        list_->RSSetViewports(1, &vp12);
         const Image& t = resolve(*targets_[0]);
         D3D12_RECT sc{0, 0,
                       static_cast<LONG>(t.level_width(targets_[0]->level())),
@@ -7208,7 +7911,19 @@ std::expected<void, std::string> Device::prepare_draw(const DrawShape& shape,
             sc.right = std::max(sc.left, std::min(sc.right, scissor_.right));
             sc.bottom = std::max(sc.top, std::min(sc.bottom, scissor_.bottom));
         }
-        list_->RSSetScissorRects(1, &sc);
+        if (scale_ && t.enlarged()) {
+            const float x =
+                static_cast<float>(t.pixels_x()) / static_cast<float>(t.width);
+            const float y =
+                static_cast<float>(t.pixels_y()) / static_cast<float>(t.height);
+            vp12.TopLeftX *= x;
+            vp12.Width *= x;
+            vp12.TopLeftY *= y;
+            vp12.Height *= y;
+            sc = t.pixels(sc);
+        }
+        record([vp12](auto* cmd) { cmd->RSSetViewports(1, &vp12); });
+        record([sc](auto* cmd) { cmd->RSSetScissorRects(1, &sc); });
         viewport_dirty_ = false;
     }
     if (dynamic_dirty_) {
@@ -7218,12 +7933,16 @@ std::expected<void, std::string> Device::prepare_draw(const DrawShape& shape,
                              static_cast<float>(factor & 0xff) / 255.0F,
                              static_cast<float>((factor >> 24) & 0xff) /
                                  255.0F};
-        list_->OMSetBlendFactor(bf);
-        list_->OMSetStencilRef(rs_[D3DRS_STENCILREF] & 0xffU);
+        record([bf, ref = rs_[D3DRS_STENCILREF] & 0xffU](auto* cmd) {
+            cmd->OMSetBlendFactor(bf);
+            cmd->OMSetStencilRef(ref);
+        });
         dynamic_dirty_ = false;
     }
     if (topology_ != shape.topology) {
-        list_->IASetPrimitiveTopology(shape.topology);
+        record([topology = shape.topology](auto* cmd) {
+            cmd->IASetPrimitiveTopology(topology);
+        });
         topology_ = shape.topology;
     }
     // A sampler heap rollover can submit and reopen the command list.
@@ -7237,12 +7956,12 @@ std::expected<void, std::string> Device::prepare_draw(const DrawShape& shape,
         const auto n = static_cast<UINT>(declaration_->raw().size());
         for (UINT i = 0; i < n; ++i)
             converted.views[i].BufferLocation += span->gpu;
-        list_->IASetVertexBuffers(17, n, converted.views.data());
+        record_vertices(17, n, converted.views.data());
     } else if (converted.pins[0]) {
         const auto n = static_cast<UINT>(declaration_->raw().size());
         for (UINT i = 0; i < n; ++i)
             converted.pins[i]->mark_used(pending());
-        list_->IASetVertexBuffers(17, n, converted.views.data());
+        record_vertices(17, n, converted.views.data());
     }
     barriers_now();
     return {};
@@ -7306,6 +8025,7 @@ bool Device::bind_streams(bool indexed) {
 HRESULT STDMETHODCALLTYPE Device::DrawPrimitive(D3DPRIMITIVETYPE type,
                                                 UINT start, UINT primitives) {
     Guard guard(this);
+    RouteScope scope(options_.route_detail, stats_.route.draw);
     if (lost_ != Lost::none) {
         ++stats_.skipped_draws;
         return D3D_OK;
@@ -7351,12 +8071,16 @@ HRESULT STDMETHODCALLTYPE Device::DrawPrimitive(D3DPRIMITIVETYPE type,
         const D3D12_INDEX_BUFFER_VIEW ib{
             span->gpu, static_cast<UINT>(fan_bytes), DXGI_FORMAT_R16_UINT};
         set_index_buffer(ib);
-        list_->DrawIndexedInstanced(primitives * 3, 1, 0,
-                                    static_cast<INT>(start), 0);
+        record([primitives, start](auto* cmd) {
+            cmd->DrawIndexedInstanced(primitives * 3, 1, 0,
+                                      static_cast<INT>(start), 0);
+        });
     } else {
-        list_->DrawInstanced(shape->vertices, 1, start, 0);
+        record([vertices = shape->vertices, start](auto* cmd) {
+            cmd->DrawInstanced(vertices, 1, start, 0);
+        });
     }
-    ++stats_.draws;
+    count_draw();
     return D3D_OK;
 }
 
@@ -7435,10 +8159,12 @@ HRESULT STDMETHODCALLTYPE Device::DrawIndexedPrimitive(D3DPRIMITIVETYPE type,
         set_index_buffer(ib);
         start = 0;
     }
-    list_->DrawIndexedInstanced(shape->fan ? primitives * 3 : shape->vertices,
-                                streams_[0].frequency & 0x3fffffffU, start,
-                                base_vertex, 0);
-    ++stats_.draws;
+    record([count = shape->fan ? primitives * 3 : shape->vertices,
+            instances = streams_[0].frequency & 0x3fffffffU, start,
+            base_vertex](auto* cmd) {
+        cmd->DrawIndexedInstanced(count, instances, start, base_vertex, 0);
+    });
+    count_draw();
     return D3D_OK;
 }
 
@@ -7447,6 +8173,7 @@ HRESULT STDMETHODCALLTYPE Device::DrawPrimitiveUP(D3DPRIMITIVETYPE type,
                                                   const void* data,
                                                   UINT stride) {
     Guard guard(this);
+    RouteScope scope(options_.route_detail, stats_.route.draw);
     if (lost_ != Lost::none) {
         ++stats_.skipped_draws;
         return D3D_OK;
@@ -7484,6 +8211,7 @@ HRESULT STDMETHODCALLTYPE Device::DrawPrimitiveUP(D3DPRIMITIVETYPE type,
         ++stats_.skipped_draws;
         return D3D_OK;
     }
+    RouteScope upload(options_.route_detail, stats_.route.upload);
     auto span = upload_alloc(vertex_bytes, 16, false);
     if (!span) {
         refuse("UP vertices", span.error());
@@ -7491,6 +8219,7 @@ HRESULT STDMETHODCALLTYPE Device::DrawPrimitiveUP(D3DPRIMITIVETYPE type,
         return D3D_OK;
     }
     std::memcpy(span->cpu, data, static_cast<std::size_t>(vertex_bytes));
+    upload.stop();
     const D3D12_VERTEX_BUFFER_VIEW vb{span->gpu,
                                       static_cast<UINT>(vertex_bytes), stride};
     set_vertex_buffers(1, &vb);
@@ -7505,11 +8234,15 @@ HRESULT STDMETHODCALLTYPE Device::DrawPrimitiveUP(D3DPRIMITIVETYPE type,
         const D3D12_INDEX_BUFFER_VIEW ib{
             ispan->gpu, static_cast<UINT>(fan_bytes), DXGI_FORMAT_R16_UINT};
         set_index_buffer(ib);
-        list_->DrawIndexedInstanced(primitives * 3, 1, 0, 0, 0);
+        record([primitives](auto* cmd) {
+            cmd->DrawIndexedInstanced(primitives * 3, 1, 0, 0, 0);
+        });
     } else {
-        list_->DrawInstanced(shape->vertices, 1, 0, 0);
+        record([vertices = shape->vertices](auto* cmd) {
+            cmd->DrawInstanced(vertices, 1, 0, 0);
+        });
     }
-    ++stats_.draws;
+    count_draw();
     return D3D_OK;
 }
 
@@ -7584,9 +8317,11 @@ HRESULT STDMETHODCALLTYPE Device::DrawIndexedPrimitiveUP(
                                      index_size == 4 ? DXGI_FORMAT_R32_UINT
                                                      : DXGI_FORMAT_R16_UINT};
     set_index_buffer(ib);
-    list_->DrawIndexedInstanced(shape->fan ? primitives * 3 : shape->vertices,
-                                1, 0, -static_cast<INT>(min_index), 0);
-    ++stats_.draws;
+    record([count = shape->fan ? primitives * 3 : shape->vertices,
+            min_index](auto* cmd) {
+        cmd->DrawIndexedInstanced(count, 1, 0, -static_cast<INT>(min_index), 0);
+    });
+    count_draw();
     return D3D_OK;
 }
 
@@ -7778,6 +8513,17 @@ Device* our_device(IDirect3DDevice9* device) {
 }
 } // namespace
 
+bool producer_stats(IDirect3DDevice9* device, ProducerStats& stats) {
+    auto* const d = our_device(device);
+    auto* const queue = d ? d->queue() : nullptr;
+    if (!queue || !d->options().measure_producer)
+        return false;
+    const auto waits = queue->waits();
+    stats = {queue->calls(), queue->bytes(), queue->full(),
+             waits.pending,  waits.events,   waits.ticks};
+    return true;
+}
+
 bool direct_device_stats(IDirect3DDevice9* device, DirectStats& stats) {
     Device* d = our_device(device);
     if (d == nullptr) {
@@ -7800,6 +8546,14 @@ HRESULT direct_device_save_pipelines(IDirect3DDevice9* device) {
     }
     Device::Guard guard(d);
     return d->save_pipelines();
+}
+
+HRESULT direct_device_simulate_removal(IDirect3DDevice9* device) {
+    Device* d = our_device(device);
+    if (d == nullptr)
+        return E_NOINTERFACE;
+    Device::Guard guard(d);
+    return d->simulate_removal();
 }
 
 HRESULT direct_device_fail_next_reset(IDirect3DDevice9* device) {

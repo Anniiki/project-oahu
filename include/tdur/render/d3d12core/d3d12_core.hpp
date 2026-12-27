@@ -70,6 +70,7 @@ class CoreDevice {
     [[nodiscard]] ID3D12Device* device() const { return device_.Get(); }
     [[nodiscard]] ID3D12CommandQueue* queue() const { return queue_.Get(); }
     [[nodiscard]] IDXGIFactory4* factory() const { return factory_.Get(); }
+    [[nodiscard]] std::optional<std::uint64_t> local_headroom() const;
     [[nodiscard]] const DXGI_ADAPTER_DESC1& adapter() const { return adapter_; }
     [[nodiscard]] std::uint64_t driver_version() const {
         return driver_version_;
@@ -96,6 +97,7 @@ class CoreDevice {
                                         DWORD milliseconds = INFINITE);
     [[nodiscard]] CoreResult<void> wait_idle();
     [[nodiscard]] std::uint64_t cpu_waits() const { return waits_; }
+    [[nodiscard]] std::int64_t fence_wait_ticks() const { return wait_ticks_; }
 
   private:
     CoreDevice() = default;
@@ -111,6 +113,7 @@ class CoreDevice {
     std::uint64_t driver_version_ = 0;
     std::uint64_t last_signal_ = 0;
     std::uint64_t waits_ = 0;
+    std::int64_t wait_ticks_ = 0;
     bool tearing_ = false;
 };
 

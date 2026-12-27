@@ -1,4 +1,4 @@
-// tdur_launcher.exe, the launcher of Projet Oahu.
+// tdur_launcher.exe, the launcher of Project Oahu.
 // Commands without a window: check for an update, apply it, verify an
 // envelope. Without a command, or when the bootstrap starts it, the launcher
 // checks the version folder it runs from, then opens its window (release
@@ -25,6 +25,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cwchar>
 #include <exception>
@@ -397,16 +398,16 @@ constexpr Text kPlayComing{
     "Jouer arrive avec une prochaine version du lanceur.",
     "Play comes with a coming version of the launcher."};
 constexpr Text kDamaged{
-    "Projet Oʻahu ne peut pas démarrer : son installation est incomplète ou "
+    "Project Oʻahu ne peut pas démarrer : son installation est incomplète ou "
     "a été modifiée. Le détail est dans le dossier etat\\journaux de "
     "l'installation.",
-    "Projet Oʻahu cannot start: its installation is incomplete or was "
+    "Project Oʻahu cannot start: its installation is incomplete or was "
     "modified. Details are in the etat\\journaux folder of the "
     "installation."};
 constexpr Text kNotInstalled{
-    "Projet Oʻahu n'est pas installé dans ce dossier : démarrez-le par "
+    "Project Oʻahu n'est pas installé dans ce dossier : démarrez-le par "
     "ProjetOahu.exe.",
-    "Projet Oʻahu is not installed in this folder: start it with "
+    "Project Oʻahu is not installed in this folder: start it with "
     "ProjetOahu.exe."};
 
 int open_window(const Arguments& arguments, Session& session,
@@ -435,16 +436,25 @@ int open_window(const Arguments& arguments, Session& session,
         if (!refresh_uninstall_entry(*places, session.root,
                                      to_string(checked.version), false, error))
             session.log.line("uninstall entry not written: " + error);
+        // Only for a confirmed version: a version on its trial start may be
+        // rolled back to one that knows the former name alone.
+        if (!context.health_file &&
+            !rename_former_shortcuts(*places, session.root, error))
+            session.log.line("former shortcut kept: " + error);
     } else {
         session.log.line("registration places unknown: " + error);
     }
     return run_window(std::move(context));
 }
 
+void show_local_message(const std::string& message) {
+    show_message(message, message);
+}
+
 constexpr Text kInstallFailed{
-    "Projet Oʻahu n'a pas pu s'installer : ce dossier ne contient pas un "
+    "Project Oʻahu n'a pas pu s'installer : ce dossier ne contient pas un "
     "paquet complet et signé. Décompressez de nouveau l'archive téléchargée.",
-    "Projet Oʻahu could not install: this folder does not hold a complete, "
+    "Project Oʻahu could not install: this folder does not hold a complete, "
     "signed package. Extract the downloaded archive again."};
 
 // First installation from the unpacked package this launcher runs from. The
@@ -460,28 +470,67 @@ int command_first_install(Session& session) {
         return kExitLocal;
     }
     const fs::path package = exe->parent_path();
-    // The player's game folder, also when the registry no longer leads to it
-    // (game_folder.hpp): the registry is read, never written.
-    const auto game = find_game_folder({}).folder;
-    const auto candidates = install_root_candidates(game);
+    const auto documents = documents_folder();
+    std::string places_error;
+    const auto places = user_registration_places(places_error);
+    auto game = registered_game_folder();
+    if (game &&
+        (!game->is_absolute() || game->root_name().native().size() != 2 ||
+         GetDriveTypeW(game->root_path().c_str()) != DRIVE_FIXED))
+        game.reset();
+    auto candidates = install_root_candidates(game);
+    if (places) {
+        if (const auto entry = read_uninstall_entry(*places)) {
+            const auto prior = root_facts(entry->install_location);
+            if (check_install_root(prior, {}, documents, 0) ==
+                    RootRefusal::none &&
+                is_plain_directory(prior.path / L"etat"))
+                candidates.insert(candidates.begin(), prior);
+        }
+    }
+    std::erase_if(candidates, [&](const auto& candidate) {
+        return check_install_root(candidate, {}, documents, 0) !=
+               RootRefusal::none;
+    });
     // An installation already there is started as it is: it updates itself.
     // A root held by the preview's own installer is never adopted.
     if (const auto existing = existing_installation(candidates)) {
         if (existing->preview) {
             const std::string where = narrow(existing->root.wstring());
-            show_message("Une préversion installée par son propre "
-                         "installateur occupe " +
-                             where +
-                             " : désinstallez-la avant d'installer Projet "
-                             "Oʻahu.",
-                         "A preview installed by its own installer holds " +
-                             where +
-                             ": uninstall it before installing Projet "
-                             "Oʻahu.");
+            show_local_message(local_format(
+                system_language(),
+                "Uninstall the preview in {} before installing Project Oʻahu.",
+                where));
             return kExitRefused;
         }
-        auto child = start_child(existing->root / widen(kBootstrapFileName), {},
-                                 false, error);
+        // A registration records a location, not authority to execute a file.
+        const auto bootstrap = existing->root / widen(kBootstrapFileName);
+        session.root = existing->root;
+        InstallState current;
+        FileDigest actual;
+        bool shared = true;
+        if (!is_plain_directory(session.root / L"etat") ||
+            !others_may_write(session.root, shared, error) || shared ||
+            !load_state(session.root, current, error) ||
+            !hash_file(bootstrap, actual, error)) {
+            show_message(kDamaged);
+            return kExitRefused;
+        }
+        const auto checked = verify_version_folder(
+            session.config(), current.current, current.current_sequence);
+        if (!checked.ok || !checked.manifest ||
+            !std::ranges::any_of(checked.manifest->files,
+                                 [&](const auto& file) {
+                                     return file.role == "bootstrap" &&
+                                            actual.size == file.size &&
+                                            actual.sha256 == file.sha256;
+                                 })) {
+            show_message(
+                "Utilisez le raccourci de votre installation existante.",
+                "Use the shortcut of your existing installation.");
+            return kExitRefused;
+        }
+        auto child = start_child(bootstrap, {}, false, error);
         if (!child) {
             show_message(kDamaged);
             return kExitLocal;
@@ -489,31 +538,47 @@ int command_first_install(Session& session) {
         close_child(*child);
         return kExitOk;
     }
-    const auto choice =
-        choose_install_root(candidates, game.value_or(fs::path()),
-                            documents_folder(), space_for_game_copy(game));
-    if (!choice.root) {
-        std::string details;
-        for (const auto& [path, refusal] : choice.refused)
-            details += "\n" + narrow(path.wstring()) + " (" +
-                       std::string(describe(refusal)) + ")";
-        show_message("Projet Oʻahu ne trouve pas de dossier où s'installer : "
-                     "il lui faut un disque local, un chemin sans espace ni "
-                     "accent et la place pour une copie du jeu." +
-                         details,
-                     "Projet Oʻahu finds no folder to install into: it needs "
-                     "a local disk, a path without spaces or accents and room "
-                     "for a copy of the game." +
-                         details);
+    const auto original = game.value_or(fs::path{});
+    std::erase_if(candidates, [&](const auto& candidate) {
+        return check_new_root(candidate, original, documents, 0) !=
+               RootRefusal::none;
+    });
+    const auto choice = choose_install_root(candidates, original, documents,
+                                            disc::bytes + (1ULL << 30));
+#if defined(TDUR_LAUNCHER_TRIALS)
+    if (!choice.root)
         return kExitRefused;
-    }
     session.root = *choice.root;
-    // The root is created private before anything is written in it.
-    if (!ensure_private_root(session.root, error)) {
-        show_message("Projet Oʻahu ne peut pas utiliser " +
-                         narrow(session.root.wstring()) + " : " + error,
-                     "Projet Oʻahu cannot use " +
-                         narrow(session.root.wstring()) + ": " + error);
+    game = find_game_folder({}).folder;
+#else
+    const auto selected = first_install_page(
+        choice.root.value_or(candidates.empty() ? fs::path{}
+                                                : candidates.front().path),
+        documents);
+    if (!selected)
+        return kExitOk;
+    session.root = selected->launcher;
+    game.reset();
+    if (!selected->source.empty()) {
+        if (!holds_audited_game(selected->source)) {
+            show_message("Vérifiez votre dossier du jeu.",
+                         "Check the game folder.");
+            return kExitRefused;
+        }
+        game = selected->source;
+    }
+#endif
+    // Recheck after extraction. Never adopt an existing empty directory.
+    if (check_new_root(root_facts(session.root), game.value_or(original),
+                       documents,
+                       disc::bytes + (1ULL << 30)) != RootRefusal::none ||
+        folders_overlap(session.root, original) ||
+        folders_overlap(session.root, package) ||
+        !create_private_directory(session.root, error) ||
+        !ensure_private_root(session.root, error)) {
+        show_local_message(local_format(system_language(),
+                                        "Project Oʻahu cannot use {}. {}",
+                                        narrow(session.root.wstring()), error));
         return kExitRefused;
     }
     session.log = Logger(log_folder(session.root), "lanceur", kFixture);
@@ -531,11 +596,9 @@ int command_first_install(Session& session) {
         if (package_fault)
             show_message(kInstallFailed);
         else
-            show_message(
-                "Projet Oʻahu n'a pas pu s'installer dans " +
-                    narrow(session.root.wstring()) + " : " + installed.detail,
-                "Projet Oʻahu could not install into " +
-                    narrow(session.root.wstring()) + ": " + installed.detail);
+            show_local_message(local_format(
+                system_language(), "Could not install Project Oʻahu in {}. {}",
+                narrow(session.root.wstring()), installed.detail));
         return kExitRefused;
     }
     session.log.line(installed.ok ? "first installation from " +
@@ -544,14 +607,12 @@ int command_first_install(Session& session) {
     // The game folder found, kept for the window and the player mode.
     if (installed.ok && game) {
         std::string kept_error;
-        if (!keep_game_folder(session.root, *game, false, kept_error))
+        if (!keep_game_folder(session.root, *game, true, kept_error))
             session.log.line("game folder not kept: " + kept_error);
     }
     // Shortcuts and the Windows entry, on a new installation only: what
     // fails is named, and the installation stays.
     InstallState state;
-    std::string places_error;
-    const auto places = user_registration_places(places_error);
     if (installed.ok && places && load_state(session.root, state, error)) {
         const auto registered = register_installation(*places, session.root,
                                                       to_string(state.current));
@@ -560,17 +621,42 @@ int command_first_install(Session& session) {
         if (!registered.desktop && !registered.programs) {
             const std::string bootstrap =
                 narrow((session.root / widen(kBootstrapFileName)).wstring());
-            show_message("Projet Oʻahu est installé, mais aucun raccourci n'a "
-                         "pu être créé : lancez-le par " +
-                             bootstrap + ".",
-                         "Projet Oʻahu is installed, but no shortcut could be "
-                         "created: start it with " +
-                             bootstrap + ".");
+            show_local_message(local_format(
+                system_language(),
+                "Project Oʻahu is installed without a shortcut. Start {}.",
+                bootstrap));
         }
     } else if (installed.ok) {
         session.log.line("registration skipped: " +
                          (places ? error : places_error));
     }
+#if !defined(TDUR_LAUNCHER_TRIALS)
+    if (installed.ok && game) {
+        OptionValues options;
+        for (const auto& language : disc::languages) {
+            if (language.id == selected->language &&
+                options.set("gameplay.language", language.code)) {
+                if (!write_file_atomically(session.root / L"etat" /
+                                               L"options.json",
+                                           options.write(), error))
+                    session.log.line("language not kept: " + error);
+                break;
+            }
+        }
+        if (!load_state(session.root, state, error) ||
+            !verify_version_folder(session.config(), state.current,
+                                   state.current_sequence)
+                 .ok ||
+            prepare_game(session.root,
+                         version_folder(session.root, state.current), false,
+                         nullptr, game)
+                    .result != "ok")
+            show_message("Lanceur installé. Vérifiez le dossier du jeu et "
+                         "relancez la préparation.",
+                         "Launcher installed. Check the game folder and retry "
+                         "preparation.");
+    }
+#endif
     auto child =
         start_child(session.root / widen(kBootstrapFileName), {}, false, error);
     if (!child) {

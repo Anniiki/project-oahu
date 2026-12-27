@@ -190,7 +190,46 @@ void test_unplugged() {
 
 } // namespace
 
+void test_presets() {
+    DeviceState rest;
+    rest.has_axis.set(0);
+    rest.axes[0] = kAxisCentre;
+    for (const DeviceKey key :
+         {DeviceKey{0x046D, 0xC24F, 0}, DeviceKey{0x346E, 2, 0},
+          DeviceKey{0x0EB7, 0x20, 0},
+          DeviceKey{0, 0, 1, DeviceKey::Bus::xbox_wheel}}) {
+        Assistant assistant({{0x0EB7, 0x183B, 0}, key}, 30);
+        expect(assistant.step() == 0 && assistant.suggest(1, rest) &&
+                   assistant.control() == Control::throttle,
+               "base: pedals learnt separately");
+        const auto setup = assistant.setup();
+        expect(setup.devices.size() == 1 && setup.devices[0] == key &&
+                   setup.force_percent == 0 && !can_drive(setup) &&
+                   setup.sources[0] && setup.sources[0]->full == 0 &&
+                   setup.sources[1] && setup.sources[1]->full == kAxisMax,
+               "base: only centred steering, no force");
+        expect(assistant.back() && assistant.back() && assistant.step() == 0,
+               "base: return to manual learning");
+    }
+    Assistant pad({{0, 0, 0, DeviceKey::Bus::xbox_manual}}, 0);
+    expect(!pad.suggest(0, rest), "base: no preset on ambiguous Xbox slot");
+    Assistant pedals({{0x0EB7, 0x183B, 0}}, 0);
+    expect(!pedals.suggest(0, rest), "base: never infer from vendor");
+    rest.axes[0] = 0;
+    Assistant turned({{0x046D, 0xC24F, 0}}, 0);
+    expect(!turned.suggest(0, rest), "base: not centred");
+    const auto setup = read_setup(
+        "tdur-wheel 1\nxinput 2 manual\ndevice 346e 0000 0\nforce 0\n");
+    expect(setup && read_setup(write_setup(*setup)) == setup &&
+               setup->devices[0].bus == DeviceKey::Bus::xbox_manual,
+           "Xbox: distinct slot");
+    expect(!read_setup("tdur-wheel 1\nxinput 4 wheel\n") &&
+               !read_setup("tdur-wheel 1\nxinput 0 manual\nxinput 0 wheel\n"),
+           "Xbox: no bad or duplicate slot");
+}
+
 int main() {
+    test_presets();
     test_whole();
     test_skip_and_back();
     test_unplugged();

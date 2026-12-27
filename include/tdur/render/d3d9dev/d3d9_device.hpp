@@ -109,6 +109,8 @@ struct DirectOptions {
     // `programs`, `capture_*` and `log` are then called from the rendering
     // thread too. Ignored with D3DCREATE_MULTITHREADED.
     bool render_thread = false;
+    // Opt-in ordered command recording behind the rendering thread.
+    bool record_draws = false;
     // Called on the rendering thread: device created or refused, first
     // refusal of each name, swap chain failures. Must not reenter D3D9.
     RefusalLog log = nullptr;
@@ -152,12 +154,52 @@ struct DirectOptions {
     // their D3D12 resource at first use; MANAGED textures keep no CPU copy.
     bool defer_targets = false;
     bool managed_textures_without_copy = false;
+    // Trials only. Time Clear through submission on the rendering thread.
+    bool route_clock = false;
+    bool route_detail = false;
+    bool route_profile = false;
+    bool measure_producer = false;
+    static constexpr unsigned profile_warmup = 20;
+    static constexpr unsigned profile_frames = 305;
+    bool sample_recording = false;
+    unsigned render_scale = 100;
+    std::uint64_t warp_scale_budget = UINT64_MAX; // WARP trials only
     bool measure_methods = false; // per-call CPU timings only for profiling
+    bool warp_fail_alpha_samples = false; // synthetic compilation failure
+};
+
+[[nodiscard]] constexpr bool use_draw_recorder(bool requested,
+                                               unsigned logical_cpus) {
+    return requested && logical_cpus > 4;
+}
+
+struct RouteTicks {
+    std::int64_t elapsed{}, state{}, constants{}, descriptors{}, upload{},
+        draw{};
+};
+
+struct RouteProfile {
+    std::uint64_t cycles{}, cpu_100ns{}, submit_cycles{}, calls{}, samples{};
+    std::uint64_t sample_cycles{}, empty_cycles{}, gpu_lists{}, submits{};
+    std::uint64_t drains{}, busy{}, full{}, fences{}, errors{};
+    std::uint64_t pending_waits{}, event_calls{};
+    std::int64_t wait_ticks{};
+    std::int64_t drain_ticks{}, submit_ticks{}, fence_ticks{};
+    double gpu_us{};
 };
 
 struct DirectStats {
+    unsigned render_scale = 100;
+    unsigned scale_targets = 0;
+    unsigned scale_reductions = 0;
+    unsigned scale_fallbacks = 0;
+    RouteProfile profile;
+    RouteTicks route;
+    std::uint64_t recorded_calls = 0;
     std::uint64_t draws = 0;
     std::uint64_t skipped_draws = 0;
+    std::uint64_t alpha_sample_draws = 0;
+    std::uint64_t alpha_sample_fallbacks = 0;
     std::uint64_t refusals = 0;
     std::uint64_t presents = 0;
     std::uint64_t presents_shown = 0; // S_OK, not occluded
@@ -207,6 +249,13 @@ HRESULT create_direct_device(IDirect3D9* factory, UINT adapter, D3DDEVTYPE type,
 
 // Statistics of a device made by create_direct_device; false otherwise.
 bool direct_device_stats(IDirect3DDevice9* device, DirectStats& stats);
+
+// Trial only. Read on the producer, without draining the queue.
+struct ProducerStats {
+    std::uint64_t calls{}, bytes{}, full{}, pending{}, events{};
+    std::int64_t wait_ticks{};
+};
+bool producer_stats(IDirect3DDevice9* device, ProducerStats& stats);
 [[nodiscard]] bool is_direct_device(IDirect3DDevice9* device);
 // Writes the pipeline library now (also done when the device is released).
 HRESULT direct_device_save_pipelines(IDirect3DDevice9* device);
@@ -214,5 +263,7 @@ HRESULT direct_device_save_pipelines(IDirect3DDevice9* device);
 // right after it released its buffers, as a refused swap chain resize
 // would, to exercise the lost state (D3DERR_DEVICENOTRESET).
 HRESULT direct_device_fail_next_reset(IDirect3DDevice9* device);
+// Inject the device's permanent loss transition on WARP only. No driver call.
+HRESULT direct_device_simulate_removal(IDirect3DDevice9* device);
 
 } // namespace tdur::render::d3d9dev

@@ -3,6 +3,7 @@
 // variants of the SM2 cache, fixed state, samplers and draw shapes, against
 // the public Direct3D 9 and Direct3D 12 definitions.
 
+#include "../src/render/d3d9dev/producer_census.hpp"
 #include "tdur/render/d3d9dev/d3d9_scene.hpp"
 #include "tdur/render/d3d9dev/d3d9_state.hpp"
 
@@ -432,6 +433,18 @@ void scene_logic() {
               "pipeline_us=20 begin_us=0 flush_us=0",
           "p99 selects one whole interval, preserving its own waits");
     check(waits.take(8).empty(), "interval samples cleared");
+    check(line.find("alpha_samples=") == std::string::npos,
+          "ordinary census unchanged");
+    dev::CensusBlock samples;
+    samples.add_frame(100, 8, true);
+    d.alpha_enabled = true;
+    d.alpha_samples = 4;
+    d.alpha_fallback = 2;
+    check(samples.take_line(1, d, 0, 0)
+                  .find("alpha_samples=4 alpha_fallback=2") !=
+              std::string::npos,
+          "sampled and fallback draws are separate");
+    d.alpha_enabled = false;
     dev::CensusBlock methods;
     for (int i = 1; i <= 100; ++i)
         methods.add_frame(100, 0, true, double(i));
@@ -616,6 +629,54 @@ void gamma_logic() {
 }
 
 int main() {
+    {
+        dev::ProducerCensus c;
+        std::array<float, 68> f{};
+        check(c.vs.observe(0, f.data(), 1) && c.vs.observe(1, f.data(), 4) &&
+                  c.vs.observe(0, f.data(), 5) && c.vs.observe(5, f.data(), 17),
+              "constant ranges");
+        c.draw();
+        check(c.vs.observe(22, f.data(), 1) && c.ps.observe(0, f.data(), 1) &&
+                  c.ps.counts.same == 0,
+              "separate stages");
+        f[0] = -0.0F;
+        check(c.vs.observe(0, f.data(), 2) && c.vs.counts.calls == 6 &&
+                  c.vs.counts.registers == 30 && c.vs.counts.same == 6 &&
+                  c.vs.counts.repeated == 1 && c.vs.counts.adjacent == 2 &&
+                  c.vs.counts.sizes == std::array<std::uint64_t, 4>{2, 2, 1, 1},
+              "bitwise rows, adjacent before draw, partial overlap");
+        check(!c.ps.observe(223, f.data(), 2) &&
+                  !c.vs.observe(255, f.data(), UINT_MAX) &&
+                  !c.vs.observe(0, nullptr, 1) &&
+                  !c.vs.observe(0, f.data(), 0) &&
+                  c.vs.observe(255, f.data(), 1),
+              "bounded writes");
+        c.source(0, &c, 1, 8, false);
+        c.source(0, &c, 1, 8, false);
+        c.draw(true);
+        c.source(0, &c, 1, 8, false);
+        c.source(0, &c, 2, 8, false);
+        c.source(0, &c, 2, 4, false);
+        c.sample(1, 2, 3, false);
+        c.sample(1, 2, 4, true);
+        c.sample(1, 2, 3, false);
+        c.sample(16, 2, 3, false);
+        c.sample(0, 14, 3, false);
+        c.source(16, &c, 1, 8, false);
+        check(
+            c.report(2).find("stream=2.500/0.500 sampler=1.000/0.500 skip=4") !=
+                std::string::npos,
+            "per-frame counts and exclusions");
+        c.clear_counts();
+        check(c.vs.observe(0, f.data(), 1) && c.vs.counts.same == 1 &&
+                  c.vs.counts.calls == 1 && !c.skipped && !c.stream.calls,
+              "known across reporting boundary");
+        c.invalidate();
+        c.source(0, &c, 2, 4, false);
+        check(c.vs.observe(0, f.data(), 1) && c.vs.counts.same == 1 &&
+                  !c.stream.repeated,
+              "unknown after state restore");
+    }
     formats();
     lock_rectangles();
     declarations();

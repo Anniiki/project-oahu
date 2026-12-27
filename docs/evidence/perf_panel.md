@@ -57,6 +57,14 @@ The panel holds references on the game's device. At the last `Release` of the
 game, and before every `Reset`, it lets them go first, then the glyph atlas
 and the flip-model presentation follow their existing rules.
 
+## Place
+
+The panel stands at the top left and ends above the game's GPS, which starts at
+line 448 of 720 on our captures (16:9). The full view is 418 lines high at
+scale 1 instead of 482, with the same letters, and the scale is rounded down.
+A test checks every height from 480 to 4320 lines. Other shapes of screen have
+not been measured in the game.
+
 ## Limits
 
 - Seen in the game on 24 December 2026 with the full view, on the usual

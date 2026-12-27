@@ -141,6 +141,21 @@ Content sample(bool french) {
     return content;
 }
 
+// The panel never covers the GPS, whatever the picture.
+void clear_of_the_map() {
+    bool clear = true;
+    for (std::uint32_t lines = 480; lines <= 4320; ++lines)
+        for (const auto view : {View::simple, View::full}) {
+            const auto size = panel_size(view, panel_scale(lines));
+            const auto bottom = panel_place(size.width).top + size.height;
+            clear = clear && bottom < map_top * lines;
+        }
+    check(clear, "the panel ends above the map");
+    check(panel_scale(720) == 1 && panel_scale(1080) == 1.5 &&
+              panel_scale(1440) == 2 && panel_scale(2160) == 3,
+          "scale by picture");
+}
+
 void picture(const char* folder) {
     Fonts fonts;
     check(load_fonts(2, fonts), "letters from Windows");
@@ -212,6 +227,7 @@ int main(int count, char** arguments) {
     limits();
     sizes();
     text();
+    clear_of_the_map();
     picture(count > 1 ? arguments[1] : nullptr);
     std::cout << (failures ? "failed" : "ok") << '\n';
     return failures ? 1 : 0;

@@ -23,7 +23,7 @@ namespace tdur::render::d3d9dev {
 // Filter of StretchRect: D3DTEXF_NONE and D3DTEXF_POINT sample the nearest
 // texel, D3DTEXF_LINEAR filters between the four nearest (public D3D9
 // documentation); any other value is refused (nullopt).
-enum class StretchFilter : std::uint8_t { point, linear };
+enum class StretchFilter : std::uint8_t { point, linear, area };
 [[nodiscard]] std::optional<StretchFilter> stretch_filter(DWORD d3d9_filter);
 
 // A rectangle of StretchRect: not empty and inside the surface.
@@ -71,6 +71,7 @@ blit_constants(const RECT& source, std::uint32_t width, std::uint32_t height);
 // one view, five root constants, two static samplers). The last constant is
 // the exponent of the gamma ramp, 1 except for the draw of the presentation.
 extern const char kBlitHlsl[];
+extern const char kReduceHlsl[];
 
 // Census of blocks of frames: one line per block of
 // kCensusFrames presentations, without ramp.
@@ -92,6 +93,9 @@ struct FrameCounters {
     std::uint64_t readbacks = 0;
     std::uint64_t stretch_draws = 0;
     std::uint64_t hazards = 0; // sampled image bound as target: null view
+    std::uint64_t alpha_samples = 0;
+    std::uint64_t alpha_fallback = 0;
+    bool alpha_enabled = false;
 };
 
 // Durations inside a single interval from one DXGI entry to the next.

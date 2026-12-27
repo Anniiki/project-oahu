@@ -29,7 +29,8 @@ class WheelPage {
     void hide();
     [[nodiscard]] bool shown() const { return watcher_ != nullptr; }
 
-    void start();
+    void start(bool suggest = false, bool manual = false);
+    [[nodiscard]] bool using_slot(unsigned slot) const;
     void stop() { assistant_.reset(); }
     void skip();
     void back();
@@ -69,6 +70,9 @@ class WheelPage {
     std::optional<input::wheel::Assistant> assistant_;
     std::vector<input::wheel::DeviceKey> asked_; // the assistant's devices
     std::vector<input::wheel::DeviceInfo> devices_;
+    std::optional<input::wheel::DeviceState> suggested_;
+    std::size_t suggested_index_{};
+    std::optional<input::wheel::DeviceInfo> manual_;
     input::wheel::Commands commands_{};
 };
 

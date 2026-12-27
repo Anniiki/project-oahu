@@ -1,15 +1,19 @@
-# Launcher of Projet Oahu and its signed updates.
+# Launcher of Project Oahu and its signed updates.
 # x64 only. Shipped programs and their tests use the static C++ runtime, so
 # that nothing has to be installed on a player's machine.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-set(TDUR_LAUNCHER_VERSION "0.1.3" CACHE STRING
+set(TDUR_LAUNCHER_VERSION "0.1.4" CACHE STRING
     "Version of the launcher package (MAJOR.MINOR.PATCH)")
 
 set(tdur_launcher_core_sources
     basics.cpp
     car_names.cpp
     command_line.cpp
+    disc_install.cpp
+    disc_search.cpp
+    disc_windows.cpp
+    update_patch.cpp
     envelope.cpp
     game_folder.cpp
     install_root.cpp
@@ -17,6 +21,7 @@ set(tdur_launcher_core_sources
     json.cpp
     manifest.cpp
     options.cpp
+    translations.cpp
     game_log.cpp
     play_history.cpp
     test_report.cpp
@@ -51,6 +56,7 @@ tdur_compile_options(tdur_launcher_game_data)
 
 # The same cache source as the offline tool, with the player static CRT.
 add_library(tdur_launcher_shaders STATIC
+    "${PROJECT_SOURCE_DIR}/src/render/d3d12core/pso_key.cpp"
     "${PROJECT_SOURCE_DIR}/src/render/d3d9sm2/sm2_program.cpp"
     "${PROJECT_SOURCE_DIR}/src/render/d3d9sm2/sm2_hlsl.cpp"
     "${PROJECT_SOURCE_DIR}/src/render/d3d9sm2/dxc_compiler.cpp"
@@ -64,7 +70,7 @@ function(tdur_launcher_library name)
     target_include_directories(${name} PUBLIC "${PROJECT_SOURCE_DIR}/include")
     target_compile_definitions(${name} PUBLIC
         WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 UNICODE _UNICODE)
-    target_link_libraries(${name} PUBLIC bcrypt winhttp shell32 advapi32 ole32
+    target_link_libraries(${name} PUBLIC bcrypt winhttp shell32 advapi32 ole32 msi cabinet Virtdisk
         uuid runtimeobject tdur_presence tdur_launcher_game_data tdur_launcher_shaders)
     tdur_compile_options(${name})
 endfunction()
@@ -105,7 +111,7 @@ tdur_compile_options(tdur_presence)
 # for the PNG previews of the tests). Options and the player mode are in the
 # core, shared with the test variants.
 set(tdur_launcher_window_sources ui_art.cpp ui_model.cpp ui_window.cpp
-    wheel_page.cpp)
+    wheel_page.cpp disc_page.cpp)
 set(tdur_launcher_window_libraries d2d1 dwmapi dwrite xinput windowscodecs ole32
     tdur_launcher_wheel)
 
@@ -116,12 +122,12 @@ add_library(tdur_launcher_wheel STATIC
 target_include_directories(tdur_launcher_wheel PUBLIC
     "${PROJECT_SOURCE_DIR}/include")
 target_compile_definitions(tdur_launcher_wheel PRIVATE
-    WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
-target_link_libraries(tdur_launcher_wheel PUBLIC dxguid)
+    WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _WIN32_WINNT=0x0A00)
+target_link_libraries(tdur_launcher_wheel PUBLIC dxguid xinput)
 tdur_compile_options(tdur_launcher_wheel)
 
 add_executable(tdur_launcher WIN32 launcher_main.cpp trusted_keys.cpp
-    ${tdur_launcher_window_sources} launcher.manifest)
+    ${tdur_launcher_window_sources} launcher.manifest original_files.rc)
 target_link_libraries(tdur_launcher PRIVATE tdur_launcher_core
     ${tdur_launcher_window_libraries})
 target_compile_definitions(tdur_launcher PRIVATE
@@ -193,6 +199,22 @@ if(BUILD_TESTING)
     tdur_compile_options(launcher_test_report_test)
     add_test(NAME launcher_test_report COMMAND launcher_test_report_test)
     set_tests_properties(launcher_test_report PROPERTIES TIMEOUT 30)
+
+    add_executable(launcher_disc_install_test
+        "${PROJECT_SOURCE_DIR}/tests/launcher/disc_install_test.cpp" disc_page.cpp
+        original_files.rc)
+    target_include_directories(launcher_disc_install_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(launcher_disc_install_test PRIVATE tdur_launcher_core)
+    tdur_compile_options(launcher_disc_install_test)
+    add_test(NAME launcher_disc_install COMMAND launcher_disc_install_test)
+    set_tests_properties(launcher_disc_install PROPERTIES TIMEOUT 30)
+
+    # The same installation on a real disc, by hand only.
+    add_executable(tdur_disc_install_trial EXCLUDE_FROM_ALL
+        "${PROJECT_SOURCE_DIR}/tests/launcher/disc_install_trial.cpp"
+        original_files.rc)
+    target_link_libraries(tdur_disc_install_trial PRIVATE tdur_launcher_core)
+    tdur_compile_options(tdur_disc_install_trial)
 
     # Options and window model, without a window.
     add_executable(launcher_ui_test

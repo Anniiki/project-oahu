@@ -41,6 +41,29 @@ Assistant::Assistant(std::vector<DeviceKey> devices, std::uint8_t force_percent)
     setup_.force_percent = std::min<std::uint8_t>(force_percent, 100);
 }
 
+bool Assistant::suggest(std::size_t device, const DeviceState& rest) noexcept {
+    if (step_ != 0 || device >= setup_.devices.size() || !rest.has_axis[0] ||
+        rest.axes[0] < kAxisCentre - 1024 || rest.axes[0] > kAxisCentre + 1024)
+        return false;
+    const auto key = setup_.devices[device];
+    if (key.bus == DeviceKey::Bus::xbox_manual)
+        return false;
+    if (key.bus == DeviceKey::Bus::direct &&
+        !known_base(std::uint32_t(key.vendor) |
+                    (std::uint32_t(key.product) << 16)))
+        return false;
+    const auto id = static_cast<std::uint8_t>(device);
+    setup_.sources[at(Control::steer_left)] =
+        Source{id, SourceKind::axis, 0, {}, kAxisCentre, 0};
+    setup_.sources[at(Control::steer_right)] =
+        Source{id, SourceKind::axis, 0, {}, kAxisCentre, kAxisMax};
+    // Pedals may be on another USB device. Always learn them, including
+    // combined Y and separate triggers. Back allows re-learning X as well.
+    setup_.force_percent = 0;
+    begin(2);
+    return true;
+}
+
 Control Assistant::control() const noexcept {
     return kOrder[std::min(step_, kSteps - 1)];
 }

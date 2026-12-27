@@ -193,8 +193,9 @@ void WheelPage::load(const std::filesystem::path& root, std::string& error) {
 
 void WheelPage::show() {
     if (watcher_ == nullptr)
-        watcher_ =
-            std::make_unique<wheel::Watcher>(system_direct_input(), nullptr);
+        watcher_ = std::make_unique<wheel::Watcher>(
+            system_direct_input(), nullptr, std::vector<wheel::DeviceKey>{},
+            std::nullopt, wheel::read_xbox);
 }
 
 void WheelPage::hide() {
@@ -219,14 +220,29 @@ void WheelPage::hide() {
     commands_ = {};
 }
 
-void WheelPage::start() {
-    if (devices_.empty())
+void WheelPage::start(bool suggest, bool manual) {
+    if ((manual && !manual_) || (!manual && devices_.empty()) ||
+        (suggest && !suggested_))
         return;
     asked_.clear();
     for (const auto& device : devices_)
         asked_.push_back(device.key);
-    assistant_.emplace(asked_, setup_ ? setup_->force_percent
+    if (manual)
+        asked_.push_back(manual_->key);
+    assistant_.emplace(asked_, manual   ? std::uint8_t{0}
+                               : setup_ ? setup_->force_percent
                                       : wheel::WheelSetup{}.force_percent);
+    if (suggest && !assistant_->suggest(suggested_index_, *suggested_))
+        assistant_.reset();
+}
+
+bool WheelPage::using_slot(unsigned slot) const {
+    const auto matches = [slot](const auto& k) {
+        return k.bus != wheel::DeviceKey::Bus::direct && k.rank == slot;
+    };
+    return (assistant_ && std::any_of(asked_.begin(), asked_.end(), matches)) ||
+           (setup_ && std::any_of(setup_->devices.begin(),
+                                  setup_->devices.end(), matches));
 }
 
 void WheelPage::skip() {
@@ -274,7 +290,39 @@ bool WheelPage::keep(std::string& error) {
 }
 
 void WheelPage::take(UiState& state, const wheel::Snapshot& now) {
-    devices_ = now.devices;
+    devices_.clear();
+    manual_.reset();
+    suggested_.reset();
+    std::size_t ambiguous = 0;
+    std::size_t bases = 0;
+    for (std::size_t i = 0; i < now.devices.size(); ++i) {
+        const auto& d = now.devices[i];
+        if (d.key.bus == wheel::DeviceKey::Bus::xbox_manual &&
+            !using_slot(d.key.rank)) {
+            if (i < now.states.size() && now.states[i]) {
+                ++ambiguous;
+                manual_ = d;
+            }
+            continue;
+        }
+        if (d.driving) {
+            ++bases;
+            if (i < now.states.size() && now.states[i]) {
+                wheel::Assistant trial({d.key}, 0);
+                if (trial.suggest(0, *now.states[i])) {
+                    suggested_index_ = devices_.size();
+                    suggested_ = now.states[i];
+                }
+            }
+        }
+        devices_.push_back(d);
+    }
+    if (bases != 1)
+        suggested_.reset();
+    if (ambiguous != 1 || bases != 0)
+        manual_.reset();
+    state.wheel_manual = manual_.has_value();
+    state.wheel_suggest = suggested_.has_value();
     state.wheel_devices.clear();
     for (const auto& device : devices_)
         state.wheel_devices.push_back(device.name);

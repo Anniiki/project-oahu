@@ -1,14 +1,12 @@
 # Project Oʻahu | Guide du joueur
 
-> Le projet s’appelle maintenant **Project Oʻahu**. La version 0.1.3 affiche encore son ancien nom, **Projet Oʻahu**, dans le lanceur, ses raccourcis et les paramètres de Windows. La prochaine version les changera d’elle-même.
-
 Jouez à la manette avec votre exemplaire PC de Test Drive Unlimited. Le lanceur prépare une copie séparée pour la préversion. Nous avons vérifié la préparation, le jeu et la désinstallation séparément, avec des outils d’essai, pas encore d’une traite depuis les boutons du lanceur.
 
 ## Ce qu’il vous faut
 
 - Windows x64. La préversion est conçue pour Windows 10 (version 1703 ou ultérieure) et Windows 11. Jusqu’à présent, nous avons effectué nos essais en jeu uniquement sous Windows 11.
-- Test Drive Unlimited sur PC en version 1.66 A, sans modification. Le lanceur peut s’installer même si la vérification du jeu échoue ensuite. Elle porte sur le programme du jeu et les fichiers de données requis.
-- 13 Go libres sur un disque local (la copie du jeu en occupe environ 8).
+- Votre propre copie PC de Test Drive Unlimited : un jeu installé, un disque ou un fichier ISO. Le jeu doit tourner avec les fichiers d’origine de la 1.66 A. Si votre copie est plus ancienne ou modifiée, le lanceur peut les reconstituer (voir plus bas).
+- 13 Go libres sur un disque local (la copie du jeu en occupe environ 8). Prévoyez 8 Go de plus si le lanceur doit aussi installer le jeu.
 
 Le téléchargement ne contient ni le programme du jeu ni ses archives d’origine. La préversion est conçue pour lire vos fichiers d’origine et modifier uniquement sa copie.
 
@@ -18,14 +16,28 @@ Le projet a dessiné les icônes des touches Xbox et PlayStation. Leurs tables u
 
 1. Sur la [page des versions](https://github.com/Anniiki/project-oahu/releases), téléchargez le fichier ZIP du lanceur de la préversion. Vous n’avez pas besoin des fichiers de code source.
 2. Dans l’Explorateur de fichiers, faites un clic droit sur le ZIP et choisissez **Extraire tout**. Choisissez un nouveau dossier en dehors du dossier du jeu. Gardez tous les fichiers ensemble.
-3. Dans le nouveau dossier, double-cliquez sur `ProjetOahu.exe`. Le programme installe et ouvre le lanceur. Cherchez **Projet Oʻahu** sur le bureau ou dans le menu Démarrer. Si aucun des deux raccourcis ne peut être créé, un message indique où le programme est installé.
-4. Choisissez **Préparer le jeu**. Si le lanceur le demande, sélectionnez le dossier du jeu d’origine. Le lanceur crée une copie séparée. La première fois, il copie dans le profil de la préversion les sauvegardes du jeu disponibles sur ce PC dans Documents. S’il n’en trouve aucune, vous commencez avec un profil vide.
+3. Dans le nouveau dossier, double-cliquez sur `ProjetOahu.exe`. Une page d’installation s’ouvre et cherche seule votre jeu : une copie installée, un disque ou un fichier ISO. Vérifiez la ligne 1 et la langue. **Copie du jeu et lanceur** permet de choisir un autre emplacement.
+4. Choisissez **Installer**. Cela peut prendre plusieurs minutes. Le lanceur crée une copie séparée du jeu. La première fois, il copie aussi dans le profil de la préversion les sauvegardes du jeu disponibles sur ce PC dans Documents. S’il n’en trouve aucune, vous commencez avec un profil vide. Pas de jeu sous la main ? **Installer le lanceur seul** permet de l’ajouter plus tard.
+5. Le lanceur s’ouvre. Si le jeu n’est pas encore prêt, choisissez **Préparer le jeu**. Cherchez **Project Oʻahu** sur le bureau ou dans le menu Démarrer. Si aucun des deux raccourcis ne peut être créé, un message indique où le programme est installé.
+
+### Le jeu n’est pas encore installé, ou le lanceur refuse votre copie ?
+
+Le lanceur peut installer les fichiers d’origine de la 1.66 A à partir de ce que vous possédez : un disque PC, votre propre fichier ISO, ou un jeu déjà installé, même modifié par un repack ou un pack de mods. Votre copie est seulement lue, jamais modifiée.
+
+1. Servez-vous de la page d’installation ci-dessus. Plus tard, la même page se trouve dans le lanceur, sous **Jouabilité** > **Installer le jeu depuis ma copie**, tant que le lanceur n’a pas préparé de jeu.
+2. À la ligne 1, choisissez le disque, le fichier ISO ou le dossier du jeu installé.
+3. La ligne 2 ne sert que si votre copie n’est pas la 1.66 A : choisissez le patch officiel 1.66A que vous possédez. S’il est dans un ZIP, décompressez-le d’abord. Le lanceur y lit les fichiers d’origine et ne l’exécute jamais.
+4. À la ligne 3, choisissez un dossier vide. **Créer un dossier ici** en fait un pour vous. Prévoyez environ 8 Go à cet endroit, en plus de la place pour la copie du lanceur.
+5. Choisissez la langue du jeu, puis **Installer**. Le lanceur compare chaque fichier à la version 1.66 A.
+6. Choisissez **Préparer le jeu**. Le jeu demande votre propre clé à son démarrage.
+
+S’il manque des fichiers, le lanceur les nomme et garde les bons. Sur un disque dur, cela peut prendre plusieurs minutes. Ajoutez le patch ou choisissez une autre copie, puis **Reprendre une installation arrêtée** avec le même dossier. Vous pouvez aussi arrêter à tout moment et reprendre plus tard. Des disques européens ont été essayés, pas ceux des autres régions.
 
 Windows peut afficher un avertissement car les programmes ne portent pas de signature d’éditeur Windows. Vérifiez que l’archive provient de la page des versions du projet. Si Windows la bloque, arrêtez-vous et notez le message exact. Le lanceur vérifie séparément la signature des mises à jour du projet.
 
 ## 2. Jouer et retrouver vos sauvegardes
 
-Ouvrez le raccourci **Projet Oʻahu** du bureau ou du menu Démarrer. Quand le jeu est prêt, choisissez **Jouer** dans le lanceur.
+Ouvrez le raccourci **Project Oʻahu** du bureau ou du menu Démarrer. Quand le jeu est prêt, choisissez **Jouer** dans le lanceur.
 
 Avant de jouer, vous pouvez vérifier les réglages graphiques, les options de jeu et les commandes. Si vous utilisez une manette, branchez-la avant de lancer le jeu. Quittez la partie par le menu du jeu.
 
@@ -43,12 +55,21 @@ En jeu, appuyez sur **F9** pour afficher, changer ou cacher le panneau de perfor
 
 **Graphismes** > **Filtrage des textures** garde les routes nettes au loin : 16x au départ, 8x, 4x ou celui du jeu.
 
+### Réglages en jeu
+
+Appuyez sur **F10**, ou sur les deux sticks de la manette ensemble, pour ouvrir une page au-dessus du jeu : distance d’affichage, filtrage des textures, plafond d’images et panneau de performances. Changez-les avec les flèches ou la croix. **Échap** ou **B** ferme la page. Chaque choix s’applique aussitôt et le lanceur le garde. Pour éteindre cette page : **Graphismes** > **Réglages graphiques en jeu (F10)** > **Non**.
+
+### Image plus nette et langue du jeu
+
+- **Graphismes** > **Échelle de rendu** calcule l’image à 125, 150 ou 200 %, puis la ramène à la taille de votre écran. Les arbres et les clôtures sont plus lisses. Elle ne marche qu’avec le rendu direct et demande une carte graphique qui a de la marge. Si le jeu ralentit, revenez à 100 %.
+- La langue du jeu choisie dans le lanceur s’applique aussi à un profil déjà existant.
+
 ### Essais
 
-Les deux sont éteints au départ, et vous pouvez les éteindre de nouveau à tout moment.
+Vous pouvez éteindre les deux à tout moment.
 
-- **Graphismes** > **Rendu D3D12 direct (essai)** affiche le jeu avec notre propre code, sur un second fil du processeur. Le premier lancement le prépare à partir de votre copie du jeu, pendant environ une minute et demie. En cas d’échec, le jeu démarre avec le rendu habituel.
-- **Jouabilité** > **Version 64 bits (essai)** ouvre le jeu que nous reconstruisons : conduite libre sur une copie de votre profil, sans rien enregistrer.
+- **Graphismes** > **Rendu D3D12 direct (essai)** affiche le jeu avec notre propre code, sur un second fil du processeur. Il est sur **Automatique** au départ. Le lanceur contrôle votre carte graphique avant le jeu, et revient seul au rendu habituel après un problème. Le premier lancement le prépare à partir de votre copie du jeu, pendant un peu plus d’une minute. Si vous annulez, ou en cas d’échec, le jeu démarre avec le rendu habituel. Choisissez **Non** pour ne plus l’essayer. Pour l’essayer de nouveau après un problème, sélectionnez encore une fois **Automatique**.
+- **Jouabilité** > **Version 64 bits (essai)** est éteinte au départ. Elle ouvre le jeu que nous reconstruisons : conduite libre sur une copie de votre profil. Sa progression est enregistrée à part et ne revient jamais dans votre jeu.
 
 ## 3. Utiliser une manette
 
@@ -81,14 +102,14 @@ Si le lanceur vous demande de refaire la copie du jeu, choisissez **Préparer le
 ## 5. Revenir au jeu d’origine ou désinstaller la préversion
 
 1. Fermez le jeu et le lanceur. Pour retrouver vos sauvegardes habituelles, lancez le jeu d’origine comme avant. Pour retirer la préversion, laissez les deux fermés et continuez ci-dessous.
-2. Ouvrez les paramètres de Windows, choisissez **Applications**, trouvez **Projet Oʻahu** et sélectionnez **Désinstaller**.
-3. Laissez la progression sur **gardée**. Si vous voyez **supprimée**, sélectionnez cette option une fois pour revenir à **gardée**. Vérifiez ce choix avant de sélectionner **Désinstaller Projet Oʻahu**. Notez le dossier indiqué à la fin.
+2. Ouvrez les paramètres de Windows, choisissez **Applications**, trouvez **Project Oʻahu** et sélectionnez **Désinstaller**.
+3. Laissez la progression sur **gardée**. Si vous voyez **supprimée**, sélectionnez cette option une fois pour revenir à **gardée**. Vérifiez ce choix avant de sélectionner **Désinstaller Project Oʻahu**. Notez le dossier indiqué à la fin.
 
-Garder votre progression ne la transfère pas vers le jeu d’origine. Une petite copie du désinstallateur peut rester dans le dossier temporaire de Windows jusqu’à la désinstallation suivante.
+Garder votre progression ne la transfère pas vers le jeu d’origine. Une petite copie du désinstallateur peut rester dans le dossier temporaire de Windows jusqu’à la désinstallation suivante. Si vous avez installé sur un autre disque, les fichiers préparés pour le rendu direct peuvent rester dans `%LOCALAPPDATA%\ProjetOahu\programs`. Vous pouvez supprimer ce dossier.
 
 ## 6. Si le jeu ne démarre pas
 
-- Vérifiez que vous avez choisi le dossier du jeu PC d’origine, avec son programme 1.66 A intact. Son fichier `TestDriveUnlimited.exe` fait 16 797 696 octets. Les repacks et les packs de mods comme Platinum utilisent un autre fichier, et le lanceur les refuse.
+- Vérifiez que vous avez choisi le dossier du jeu PC d’origine, avec son programme 1.66 A intact. Son fichier `TestDriveUnlimited.exe` fait 16 797 696 octets. Les repacks et les packs de mods comme Platinum utilisent un autre fichier. **Jouabilité** > **Installer le jeu depuis ma copie** peut refaire les fichiers d’origine à partir de ce que vous possédez.
 - Si le lanceur nomme des fichiers DLL manquants, ajoutez-les à votre dossier du jeu depuis votre installation d’origine. Le lancement suivant les copie.
 - Si le jeu affiche « Could not write license data! », vérifiez que vous avez la version 0.1.3 ou une plus récente. Si le message revient, signalez-le avec un rapport de test (section 7).
 - Si une partie est déjà en cours, fermez le jeu avant de choisir de nouveau **Jouer**.

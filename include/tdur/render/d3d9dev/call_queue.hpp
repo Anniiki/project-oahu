@@ -27,7 +27,14 @@ class CallQueue {
     static constexpr std::size_t kAlign = 16;
 
     // `bytes`: a power of two. `context` is handed to every call.
-    CallQueue(std::size_t bytes, void* context);
+    CallQueue(std::size_t bytes, void* context, bool measure_waits = false);
+    // Producer-only. The first failed predicate is one actual wait.
+    // OS calls include retries and may return immediately.
+    struct Waits {
+        std::uint64_t pending{}, events{};
+        std::int64_t ticks{};
+    };
+    [[nodiscard]] Waits waits() const { return waits_; }
     // Runs what is queued, then ends the thread.
     ~CallQueue();
     CallQueue(const CallQueue&) = delete;
@@ -59,6 +66,11 @@ class CallQueue {
         std::memcpy(at + sizeof(Header), &call, sizeof(Call));
         ++calls_;
         return extra == 0 ? nullptr : at + sizeof(Header) + own;
+    }
+    // Producer only. An earlier command may still be filled in while
+    // it remains the last command and has not been published.
+    [[nodiscard]] bool private_tail(std::uint64_t serial) const {
+        return serial == calls_ && write_ != published_local_;
     }
     // Shows the queued calls to the consumer and wakes it.
     void publish();
@@ -118,6 +130,8 @@ class CallQueue {
     std::uint64_t calls_ = 0;
     std::uint64_t bytes_ = 0;
     std::uint64_t full_ = 0;
+    bool measure_waits_{};
+    Waits waits_{};
     alignas(64) std::atomic<std::size_t> published_{0};
     std::atomic<bool> stop_{false};
     alignas(64) std::atomic<std::size_t> read_{0};

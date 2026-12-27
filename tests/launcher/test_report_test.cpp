@@ -6,6 +6,7 @@
 #include "tdur/launcher/game_log.hpp"
 #include "tdur/launcher/platform.hpp"
 #include "tdur/launcher/player.hpp"
+#include "tdur/launcher/renderer_status.hpp"
 #include "tdur/launcher/test_report.hpp"
 
 #include <windows.h>
@@ -47,11 +48,21 @@ constexpr std::string_view kSession =
     R"("C:\\Users\\Someone"]}})";
 
 constexpr std::string_view kMeasure =
-    "Projet O'ahu performance report\r\nVersion: 0.1.1\r\n"
+    "Project O'ahu performance report\r\nVersion: 0.1.1\r\n"
     "Renderer: Direct3D 12\r\nFrames per second: 141.2\r\n"
     "Added by hand: C:\\Users\\Someone\r\nBad\x01line\r\nGPU: 97%\r\n";
 
 void test_parts() {
+    constexpr auto renderer =
+        R"({"command":"play","result":"ok","code":"played","details":{"renderer":"next-lost"}})";
+    std::string error;
+    const auto parsed_report = read_player_report(renderer, error);
+    expect(parsed_report && parsed_report->renderer == "next-lost" &&
+               holds(renderer_status("next-lost", true), "Automatique") &&
+               holds(session_summary(renderer), "device lost") &&
+               holds(session_summary(renderer), "Automatic") &&
+               renderer_status("unknown", false).empty(),
+           "same reason in both languages and the shared report");
     const auto session = session_summary(kSession);
     expect(session == "20261225-010203: alarm, startup-failed, end crash, "
                       "exit code 0xC0000005, observer-log-unreadable",

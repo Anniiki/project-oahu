@@ -32,7 +32,8 @@ enum class ProgramVariant : std::uint8_t {
     base = 0,
     clip = 1,
     alpha = 2,
-    sprite = 3
+    sprite = 3,
+    alpha_samples = 4 // pixel only, generated in memory on demand
 };
 
 struct ProgramRef {

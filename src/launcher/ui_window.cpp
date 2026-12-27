@@ -1,8 +1,10 @@
 #include "ui_window.hpp"
 
+#include "disc_page.hpp"
 #include "ui_art.hpp"
 #include "wheel_page.hpp"
 
+#include "tdur/game/installation.hpp"
 #include "tdur/launcher/command_line.hpp"
 #include "tdur/launcher/game_folder.hpp"
 #include "tdur/launcher/game_log.hpp"
@@ -11,6 +13,7 @@
 #include "tdur/launcher/play_history.hpp"
 #include "tdur/launcher/player.hpp"
 #include "tdur/launcher/presence_session.hpp"
+#include "tdur/launcher/renderer_status.hpp"
 #include "tdur/launcher/system_preferences.hpp"
 #include "tdur/launcher/test_report.hpp"
 
@@ -43,7 +46,7 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 constexpr wchar_t kClassName[] = L"ProjetOahuLauncher";
-constexpr wchar_t kTitle[] = L"Projet Oʻahu";
+constexpr wchar_t kTitle[] = L"Project Oʻahu";
 constexpr UINT kUpdateDownloading = WM_APP + 1;
 constexpr UINT kUpdateDone = WM_APP + 2;
 constexpr UINT kUpdateProgress = WM_APP + 3;
@@ -107,7 +110,7 @@ constexpr UINT32 kDiscordBlue = 0x5865F2;
 // the user's browser and only when asked.
 constexpr const wchar_t* kCommunityPage = L"https://discord.gg/pd6Gwq7PqC";
 constexpr const wchar_t* kSourcePage =
-    L"https://github.com/Anniiki/projet-oahu";
+    L"https://github.com/Anniiki/project-oahu";
 
 // Icons of the pages in "Segoe MDL2 Assets", the symbols of Windows 10 and
 // 11, in the order of kPages.
@@ -163,6 +166,9 @@ constexpr Text kNoGameYet{
     "cet ordinateur.",
     "Games started from here will show up in this place. They stay on this "
     "computer."};
+constexpr Text kOriginalProgram{"Jeu d'origine", "Original game"};
+constexpr Text kOurProgram{"Project Oʻahu 64 bits (essai)",
+                           "Project Oʻahu 64-bit (trial)"};
 constexpr Text kNewsTitle{"Nouveautés", "What's new"};
 constexpr Text kCarLabel{"Voiture", "Car"};
 constexpr Text kLengthLabel{"Durée", "Length"};
@@ -183,8 +189,25 @@ constexpr Text kStatusHidden{"Rien n'est montré à vos amis.",
 constexpr Text kOn{"Activé", "On"};
 constexpr Text kOff{"Désactivé", "Off"};
 // First letters of the days, Sunday first.
-constexpr std::string_view kDaysFr[] = {"D", "L", "M", "M", "J", "V", "S"};
-constexpr std::string_view kDaysEn[] = {"S", "M", "T", "W", "T", "F", "S"};
+constexpr std::string_view weekdays[][7] = {
+    {"D", "L", "M", "M", "J", "V", "S"},
+    {"S", "M", "T", "W", "T", "F", "S"},
+    {"S", "M", "D", "M", "D", "F", "S"},
+    {"D", "S", "T", "Q", "Q", "S", "S"},
+    {"D", "L", "M", "X", "J", "V", "S"},
+    {"D", "L", "M", "M", "G", "V", "S"},
+    {"Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"}};
+
+std::string relative_day(std::uint64_t start, std::uint64_t now, int offset,
+                         Language language) {
+    if (language == Language::french || language == Language::english)
+        return day_text(start, now, offset, language == Language::french);
+    const auto days = local_day(now, offset) - local_day(start, offset);
+    if (days <= 1)
+        return std::string(
+            translated(language, days <= 0 ? "today" : "yesterday"));
+    return local_format(language, "{} days ago", days);
+}
 
 constexpr Text kChecking{"Vérification de la copie du jeu.",
                          "Checking the game copy."};
@@ -215,10 +238,10 @@ constexpr Text kPrepareCancelled{
     "Préparation annulée : « Préparer le jeu » la reprend.",
     "Preparation cancelled: Prepare the game starts it again."};
 constexpr Text kProgressHelp{
-    "Votre progression est le profil de Projet Oʻahu, dans le dossier joueur "
+    "Votre progression est le profil de Project Oʻahu, dans le dossier joueur "
     "de l'installation. Vos sauvegardes d'origine, dans Documents, ne sont "
     "jamais touchées.",
-    "Your progress is the profile of Projet Oʻahu, in the joueur folder of "
+    "Your progress is the profile of Project Oʻahu, in the joueur folder of "
     "the installation. Your original saves, in Documents, are never "
     "touched."};
 constexpr Text kTestReportHelp{
@@ -281,6 +304,7 @@ constexpr Text kSetupHints{
 enum class HitKind {
     page,
     row,
+    retry_direct,
     previous_choice,
     next_choice,
     community,
@@ -330,6 +354,7 @@ class LauncherWindow {
     explicit LauncherWindow(WindowContext context)
         : context_(std::move(context)), capabilities_(context_.capabilities) {}
     ~LauncherWindow() {
+        stop_disc();
         closing_ = true;
         if (worker_.joinable())
             worker_.join();
@@ -346,6 +371,8 @@ class LauncherWindow {
     LauncherWindow(const LauncherWindow&) = delete;
     LauncherWindow& operator=(const LauncherWindow&) = delete;
     int run();
+    std::optional<disc::Request> first_page(const disc::Path& proposal,
+                                            const disc::Path& documents);
     bool render_to_png(const PreviewRequest& request, std::string& error);
 
   private:
@@ -362,8 +389,21 @@ class LauncherWindow {
     void draw_row(const Row& row, std::size_t index, float left, float right,
                   float top, float height);
     void draw_help(const std::vector<Row>& rows, D2D1_RECT_F area);
+    void draw_flag(Language language, float x, float y);
     void draw_text(std::string_view text, IDWriteTextFormat* format,
                    D2D1_RECT_F rect, UINT32 rgb);
+    void draw_disc(D2D1_SIZE_F size);
+    void disc_input(Input value);
+    void poll_disc();
+    void begin_discovery();
+    std::optional<disc::Request> first_choice_;
+    disc::Discovery discovery_;
+    disc::Path suggested_extraction_;
+    void stop_disc() {
+        disc_cancel_ = true;
+        if (disc_worker_.joinable())
+            disc_worker_.join();
+    }
     void input(Input value);
     void carry_out(const Effect& effect);
     void click(float x, float y);
@@ -372,6 +412,7 @@ class LauncherWindow {
     void finish_update();
     void start_player_check();
     void finish_player_check();
+    OptionValues session_values();
     void start_session();
     void start_prepare();
     void finish_prepare();
@@ -438,7 +479,8 @@ class LauncherWindow {
     void poll_pad();
     void write_health();
     void keep_unreadable_options(const std::string& reason);
-    void save_options();
+    bool save_options();
+    void take_game_choices();
     std::string notes_for(const std::string& english,
                           const std::string& french) const;
     float scale() const {
@@ -451,6 +493,12 @@ class LauncherWindow {
             InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
+    DiscPage disc_page_;
+    bool close_after_disc_ = false;
+    std::thread disc_worker_;
+    std::atomic<bool> disc_cancel_ = false, disc_done_ = false;
+    std::atomic<unsigned> disc_progress_ = 0;
+    disc::Result disc_result_;
     WindowContext context_;
     HWND hwnd_ = nullptr;
     bool preparing_shaders_ = false;
@@ -507,6 +555,11 @@ class LauncherWindow {
     Capabilities capabilities_;
     std::string play_reason_fr_;
     std::string play_reason_en_;
+    std::string renderer_fr_, renderer_en_, renderer_code_;
+    std::string refusal_code_;
+    bool preparation_refused_ = false;
+    void refresh_refusal();
+    std::optional<PlayerReport> shown_report_;
     std::string last_session_fr_;
     std::string last_session_en_;
     // The texts of a preview of the trial page.
@@ -666,14 +719,99 @@ bool LauncherWindow::ensure_target() {
     return true;
 }
 
+void LauncherWindow::draw_flag(Language language, float x, float y) {
+    constexpr UINT32 red = 0xCE1126, white = 0xFFFFFF, blue = 0x123C87,
+                     gold = 0xFFCD00;
+    auto band = [&](float a, float b, float w, float h, UINT32 color) {
+        brush_->SetColor(D2D1::ColorF(color));
+        target_->FillRectangle({x + a, y + b, x + a + w, y + b + h},
+                               brush_.Get());
+    };
+    switch (language) {
+    case Language::french:
+    case Language::italian:
+        band(0, 0, 9, 18, language == Language::french ? 0x002395u : 0x009246u);
+        band(9, 0, 9, 18, white);
+        band(18, 0, 9, 18, red);
+        break;
+    case Language::german:
+        band(0, 0, 27, 6, 0x101010);
+        band(0, 6, 27, 6, red);
+        band(0, 12, 27, 6, gold);
+        break;
+    case Language::russian:
+        band(0, 0, 27, 6, white);
+        band(0, 6, 27, 6, blue);
+        band(0, 12, 27, 6, red);
+        break;
+    case Language::spanish:
+        band(0, 0, 27, 18, red);
+        band(0, 4.5f, 27, 9, gold);
+        break;
+    case Language::portuguese:
+        band(0, 0, 11, 18, 0x006600);
+        band(11, 0, 16, 18, red);
+        brush_->SetColor(D2D1::ColorF(gold));
+        target_->FillEllipse({{x + 11, y + 9}, 4, 4}, brush_.Get());
+        band(8.5f, 6, 5, 5, red);
+        band(9.5f, 7, 3, 3, white);
+        band(10.5f, 8, 1, 1, blue);
+        break;
+    case Language::english:
+        band(0, 0, 27, 18, blue);
+        target_->PushAxisAlignedClip({x, y, x + 27, y + 18},
+                                     D2D1_ANTIALIAS_MODE_ALIASED);
+        for (auto color : {white, red}) {
+            brush_->SetColor(D2D1::ColorF(color));
+            const float width = color == white ? 3.5f : 1.5f;
+            target_->DrawLine({x, y}, {x + 27, y + 18}, brush_.Get(), width);
+            target_->DrawLine({x, y + 18}, {x + 27, y}, brush_.Get(), width);
+        }
+        target_->PopAxisAlignedClip();
+        band(10, 0, 7, 18, white);
+        band(0, 5.5f, 27, 7, white);
+        band(11.5f, 0, 4, 18, red);
+        band(0, 7, 27, 4, red);
+        break;
+    }
+}
+
 void LauncherWindow::draw_text(std::string_view text, IDWriteTextFormat* format,
                                D2D1_RECT_F rect, UINT32 rgb) {
     if (text.empty())
         return;
-    const std::wstring wide = widen(text);
+    const auto width = rect.right - rect.left, height = rect.bottom - rect.top;
+    if (width <= 0 || height <= 0)
+        return;
+    const auto wide = widen(text);
     brush_->SetColor(D2D1::ColorF(rgb));
-    target_->DrawText(wide.c_str(), static_cast<UINT32>(wide.size()), format,
-                      rect, brush_.Get());
+    ComPtr<IDWriteTextLayout> layout;
+    const auto count = static_cast<UINT32>(wide.size());
+    if (FAILED(dwrite_->CreateTextLayout(wide.data(), count, format, width,
+                                         height, layout.GetAddressOf())))
+        return;
+    // Measure without the inherited ellipsis. Keep logs and arbitrary paths
+    // readable even when they cannot fit at the minimum font size.
+    DWRITE_TRIMMING none{};
+    layout->SetTrimming(&none, nullptr);
+    auto size = format->GetFontSize();
+    for (;;) {
+        DWRITE_TEXT_METRICS metrics{};
+        if (FAILED(layout->GetMetrics(&metrics)))
+            break;
+        if (metrics.width <= width && metrics.height <= height)
+            break;
+        if (size <= 11.0f) {
+            DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+            layout->SetTrimming(&trim, ellipsis_.Get());
+            break;
+        }
+        size = std::max(11.0f, size - 1.0f);
+        if (FAILED(layout->SetFontSize(size, {0, count})))
+            break;
+    }
+    target_->DrawTextLayout({rect.left, rect.top}, layout.Get(), brush_.Get(),
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
 void LauncherWindow::panel(D2D1_RECT_F rect, UINT32 rgb, float radius) {
@@ -749,9 +887,14 @@ void LauncherWindow::draw_row(const Row& row, std::size_t index, float left,
     draw_text(option.label.in(language), label_format_.Get(),
               {left + 18, top + 8, spinner - 12, top + 32},
               enabled ? kText : kGreyed);
+    const std::string_view last_renderer = language == Language::french
+                                               ? std::string_view(renderer_fr_)
+                                               : std::string_view(renderer_en_);
     const std::string_view reason = !status.enabled ? status.reason.in(language)
-                                    : frozen        ? kFrozen.in(language)
-                                                    : std::string_view();
+                                    : option.id == "display.direct" && !frozen
+                                        ? last_renderer
+                                    : frozen ? kFrozen.in(language)
+                                             : std::string_view();
     draw_text(reason, reason_format_.Get(),
               {left + 18, top + 33, right - 18, top + height - 4}, kGreyed);
     const auto choices = choices_of(option, capabilities_);
@@ -762,10 +905,19 @@ void LauncherWindow::draw_row(const Row& row, std::size_t index, float left,
             label = choice.label.in(language);
     }
     // The value sits between its two arrows, at the right of the row.
+    const bool flag = option.id == "launcher.language";
+    if (flag)
+        draw_flag(language, spinner + 31, top + 11);
     draw_text(label, value_format_.Get(),
-              {spinner + 30, top + 8, right - 30, top + 32},
+              {spinner + (flag ? 62 : 30), top + 8, right - 30, top + 32},
               enabled ? kText : kGreyed);
     if (enabled && choices.size() > 1) {
+        if (option.id == "display.direct" && current == "auto") {
+            const auto retry =
+                clipped({spinner + 30, top, right - 30, top + 40});
+            if (retry.bottom > retry.top)
+                hits_.push_back({retry, HitKind::retry_direct, index});
+        }
         const D2D1_RECT_F previous{spinner, top, spinner + 30, top + 40};
         const D2D1_RECT_F next{right - 30, top, right, top + 40};
         draw_text("\xE2\x80\xB9", value_format_.Get(),
@@ -844,12 +996,12 @@ void LauncherWindow::draw_rail(float height, bool uninstalling) {
     const auto language = state_.language;
     draw_rail_light(target_.Get(), {0, 0, kRailWidth, height});
     draw_mark(d2d_.Get(), target_.Get(), {20, 22, 62, 64});
-    draw_text("Projet O\xCA\xBB"
+    draw_text("Project O\xCA\xBB"
               "ahu",
               brand_format_.Get(), {74, 21, kRailWidth - 8, 46}, kText);
     if (!uninstalling)
-        draw_text("Version " + state_.update.installed, reason_format_.Get(),
-                  {74, 45, kRailWidth - 8, 64}, kDim);
+        draw_text(local_format(language, "Version {}", state_.update.installed),
+                  reason_format_.Get(), {74, 45, kRailWidth - 8, 64}, kDim);
     if (uninstalling)
         return;
     // Short windows bring the pages closer rather than losing the links.
@@ -919,7 +1071,6 @@ D2D1_RECT_F LauncherWindow::card(D2D1_RECT_F area, std::string_view title) {
 // is known of the games played. Only its two rows take the focus.
 void LauncherWindow::draw_home(D2D1_SIZE_F size) {
     const auto language = state_.language;
-    const bool french = language == Language::french;
     const auto rows = rows_of(state_);
     const float left = kRailWidth + 24;
     const float right = size.width - 24;
@@ -942,10 +1093,10 @@ void LauncherWindow::draw_home(D2D1_SIZE_F size) {
               hero_format_.Get(),
               {left + 28, hero.top + 44, words, hero.top + 94}, 0xFFFFFF);
     if (last != nullptr) {
-        const auto line =
-            (french ? "Dernière partie " : "Last game ") +
-            day_text(last->start_ms, now_ms(), utc_offset_, french) + ", " +
-            duration_text(last->seconds);
+        const auto line = local_format(language, "Last game {}",
+                                       relative_day(last->start_ms, now_ms(),
+                                                    utc_offset_, language)) +
+                          ", " + duration_text(last->seconds);
         draw_text(line, label_format_.Get(),
                   {left + 28, hero.top + 94, words, hero.top + 120}, 0xDCE6F2);
     }
@@ -979,24 +1130,49 @@ void LauncherWindow::draw_home(D2D1_SIZE_F size) {
                               context_.installed_notes_fr),
               small_format_.Get(), news, kDim);
     target_->PopAxisAlignedClip();
+    // Which program Play starts, at the left of the updates, once the
+    // installed player brings ours.
+    const bool programs = rows.size() > 2;
+    const std::size_t last_row = rows.size() - 1;
+    const float split = left + (right - left) * 0.5f;
+    if (programs) {
+        const D2D1_RECT_F program{left, hero.bottom + kGap, split - kGap / 2,
+                                  hero.bottom + kGap + update_height};
+        const bool focused = !state_.rail_focus && state_.focus == 1;
+        panel(program, focused ? kFocusFill : kPanel, kRound);
+        ring(program, focused ? kAccent : kEdge, focused ? 2.0f : 1.0f, kRound);
+        draw_text(rows[1].label.in(language), label_format_.Get(),
+                  {left + 18, program.top + 13, left + 170, program.bottom - 6},
+                  rows[1].enabled ? kText : kGreyed);
+        draw_text((state_.native_chosen ? kOurProgram : kOriginalProgram)
+                      .in(language),
+                  right_format_.Get(),
+                  {left + 170, program.top + 15, program.right - 18,
+                   program.bottom - 6},
+                  state_.native_chosen ? kAccent : kDim);
+        hits_.push_back({program, HitKind::row, 1});
+    }
     // Updates: the row, and what they last said.
-    const D2D1_RECT_F update{left, hero.bottom + kGap, right,
+    const float update_left = programs ? split + kGap / 2 : left;
+    const D2D1_RECT_F update{update_left, hero.bottom + kGap, right,
                              hero.bottom + kGap + update_height};
-    const bool update_focused = !state_.rail_focus && state_.focus == 1;
+    const bool update_focused = !state_.rail_focus && state_.focus == last_row;
     panel(update, update_focused ? kFocusFill : kPanel, kRound);
     ring(update, update_focused ? kAccent : kEdge, update_focused ? 2.0f : 1.0f,
          kRound);
     if (rows.size() > 1) {
-        const float middle = left + (right - left) * 0.45f;
-        draw_text(rows[1].label.in(language), label_format_.Get(),
-                  {left + 18, update.top + 13, middle, update.bottom - 6},
-                  rows[1].enabled ? kText : kGreyed);
+        const float middle =
+            update_left + (right - update_left) * (programs ? 0.55f : 0.45f);
+        draw_text(
+            rows[last_row].label.in(language), label_format_.Get(),
+            {update_left + 18, update.top + 13, middle, update.bottom - 6},
+            rows[last_row].enabled ? kText : kGreyed);
         draw_text(update_line(state_), right_format_.Get(),
                   {middle + 12, update.top + 15, right - 18, update.bottom - 6},
                   state_.update.phase == UpdatePhase::available    ? kAccent
                   : state_.update.phase == UpdatePhase::up_to_date ? kGood
                                                                    : kDim);
-        hits_.push_back({update, HitKind::row, 1});
+        hits_.push_back({update, HitKind::row, last_row});
     }
     const float top = update.bottom + kGap;
     const float wide = (side - kGap - left - kGap) / 2;
@@ -1028,7 +1204,7 @@ void LauncherWindow::draw_play_time(D2D1_RECT_F area) {
     const float ceiling = inner.top + 58;
     const float slot = (inner.right - inner.left) / 7;
     const auto today = local_day(now_ms(), utc_offset_);
-    const auto& letters = language == Language::french ? kDaysFr : kDaysEn;
+    const auto& letters = weekdays[static_cast<std::size_t>(language)];
     for (std::size_t i = 0; i < days.size(); ++i) {
         const float x = inner.left + slot * static_cast<float>(i);
         const float share =
@@ -1049,7 +1225,6 @@ void LauncherWindow::draw_play_time(D2D1_RECT_F area) {
 
 void LauncherWindow::draw_last_game(D2D1_RECT_F area) {
     const auto language = state_.language;
-    const bool french = language == Language::french;
     const auto inner = card(area, kLastGame.in(language));
     const auto* last = history_.last();
     float y = inner.top;
@@ -1069,7 +1244,7 @@ void LauncherWindow::draw_last_game(D2D1_RECT_F area) {
             line(kCarLabel, last->car);
         line(kLengthLabel, duration_text(last->seconds));
         line(kWhenLabel,
-             day_text(last->start_ms, now_ms(), utc_offset_, french));
+             relative_day(last->start_ms, now_ms(), utc_offset_, language));
         y += 6;
     }
     // How it ended, in the player mode's words, in what is left.
@@ -1328,13 +1503,9 @@ void LauncherWindow::draw_wheel(D2D1_SIZE_F size) {
         } else if (assistant->note() == input::wheel::Note::already_used) {
             const auto name =
                 wheel_control_name(assistant->used_by()).in(language);
-            note = language == Language::french
-                       ? std::format("Déjà pris par « {} ». Choisissez une "
-                                     "autre commande.",
-                                     name)
-                       : std::format("Already used by \"{}\". Choose another "
-                                     "control.",
-                                     name);
+            note = local_format(
+                language, "Already used by \"{}\". Choose another control.",
+                name);
             colour = kTroubleText;
         }
         draw_text(
@@ -1428,7 +1599,7 @@ void LauncherWindow::list_games() {
     state_.games.clear();
     for (const auto& game : games_)
         state_.games.push_back({game_title(game, utc_offset_, true),
-                                game_title(game, utc_offset_, false)});
+             game_title(game, utc_offset_, false, state_.language)});
     games_listed_ = true;
 }
 
@@ -1493,10 +1664,17 @@ HRESULT LauncherWindow::draw_frame() {
     hits_.clear();
     const auto size = target_->GetSize();
     const auto language = state_.language;
+    if (disc_page_.open) {
+        draw_disc(size);
+        return target_->EndDraw();
+    }
     // The uninstall page stands alone: no other page is offered.
     const bool uninstalling = state_.page == Page::uninstall;
     draw_rail(size.height, uninstalling);
     if (state_.page == Page::home && !state_.trials) {
+        state_.native_offered = capabilities_.has("native-client");
+        state_.native_chosen = effective_value(*find_option("gameplay.native"),
+                                               values_, capabilities_) == "on";
         draw_home(size);
         return target_->EndDraw();
     }
@@ -1601,21 +1779,72 @@ void LauncherWindow::keep_unreadable_options(const std::string& reason) {
     options_writable_ = moved;
 }
 
-void LauncherWindow::save_options() {
+bool LauncherWindow::save_options() {
     if (!options_writable_)
-        return;
+        return false;
     std::string error;
-    if (!write_file_atomically(options_file_, values_.write(), error) &&
-        context_.updater.log != nullptr)
+    if (write_file_atomically(options_file_, values_.write(), error))
+        return true;
+    if (context_.updater.log != nullptr)
         context_.updater.log->line("options not saved: " + error);
+    return false;
+}
+
+// What the player changed over the game (F10) becomes the launcher's values:
+// read once, when no session runs.
+void LauncherWindow::take_game_choices() {
+    const auto file = context_.root / L"joueur" / L"reglages-en-jeu.txt";
+    if (!options_writable_ || !is_plain_file(file))
+        return;
+    std::string text;
+    std::string error;
+    if (!read_small_file(file, 4096, text, error)) {
+        log("in-game settings not read: " + error);
+        return;
+    }
+    if (values_.take_game_choices(text) != 0 && !save_options())
+        return; // kept for the next time
+    DeleteFileW(file.c_str());
 }
 
 // The notes of the installed version follow the language; those of an offered
 // update come with the next check.
+void LauncherWindow::refresh_refusal() {
+    const auto language = state_.language;
+    play_reason_en_ = std::string(translated(
+                          language, preparation_refused_ ? "Game setup stopped."
+                                                         : "Cannot play.")) +
+                      " " + player_refusal_en(refusal_code_, language);
+    if (preparation_refused_ && refusal_code_ == "game-not-supported" &&
+        state_.can_install_disc)
+        play_reason_en_ +=
+            " " + std::string(translated(language,
+                                         "Repair from your copy in Gameplay."));
+}
+
 void LauncherWindow::change_language(Language language) {
     const auto shown =
         notes_for(context_.installed_notes_en, context_.installed_notes_fr);
     state_.language = language;
+    if (shown_report_) {
+        const auto status = renderer_code_;
+        show_last_session(*shown_report_);
+        renderer_code_ = status;
+    }
+    renderer_fr_ = renderer_status(renderer_code_, true);
+    renderer_en_ = renderer_status(renderer_code_, false, language);
+    if (!state_.play_reason.fr.empty() &&
+        state_.play_reason.fr.data() == play_reason_fr_.data() &&
+        !state_.trials) {
+        refresh_refusal();
+        state_.play_reason = {play_reason_fr_, play_reason_en_};
+    }
+    for (std::size_t i = 0; i < games_.size() && i < state_.games.size(); ++i)
+        state_.games[i].en =
+            game_title(games_[i], utc_offset_, false, language);
+    measure_screen();
+    if (!state_.game_folder.en.empty() && !folder_refused_)
+        show_game_folder();
     if (state_.update.notes == shown)
         state_.update.notes =
             notes_for(context_.installed_notes_en, context_.installed_notes_fr);
@@ -1625,6 +1854,20 @@ void LauncherWindow::carry_out(const Effect& effect) {
     switch (effect.kind) {
     case EffectKind::option_changed:
         save_options();
+        if (effect.option_id == "display.direct" && !state_.game_running &&
+            capabilities_.has("direct-auto")) {
+            std::string error;
+            const auto dir = context_.root / L"etat";
+            const bool retry = effect.value == "auto";
+            const bool saved =
+                ensure_plain_directory(dir, error) &&
+                write_file_atomically(dir / L"direct-retry",
+                                      retry ? "retry-v1" : "cancel", error);
+            const auto status = !saved ? "state" : retry ? "retry" : "";
+            renderer_code_ = status;
+            renderer_fr_ = renderer_status(status, true);
+            renderer_en_ = renderer_status(status, false, state_.language);
+        }
         if (effect.option_id == "launcher.language")
             change_language(choose_language(effect.value, user_languages()));
         if (effect.option_id == "launcher.install_updates") {
@@ -1667,8 +1910,11 @@ void LauncherWindow::carry_out(const Effect& effect) {
         break;
     }
     case EffectKind::start_wheel:
+    case EffectKind::suggest_wheel:
+    case EffectKind::manual_wheel:
         wheel_not_kept_ = false;
-        wheel_.start();
+        wheel_.start(effect.kind == EffectKind::suggest_wheel,
+                     effect.kind == EffectKind::manual_wheel);
         state_.wheel_running = wheel_.assistant() != nullptr;
         poll_wheel(); // the buttons of the new step, before they are drawn
         break;
@@ -1730,6 +1976,22 @@ void LauncherWindow::carry_out(const Effect& effect) {
     case EffectKind::uninstall:
         start_uninstall();
         break;
+    case EffectKind::install_disc:
+        if (!state_.can_install_disc || state_.preparing ||
+            state_.game_running || closing_ || updating_ ||
+            player_worker_.joinable() || worker_.joinable() ||
+            prepare_worker_.joinable() || disc_worker_.joinable() ||
+            path_exists(context_.root / L"installation.json"))
+            break;
+        hits_.clear();
+        disc_page_ = {};
+        disc_page_.open = true;
+        disc_page_.select_language(
+            state_.language,
+            values_.stored(*find_option("gameplay.language")).value_or(""));
+        disc_page_.request.launcher = context_.root;
+        begin_discovery();
+        break;
     case EffectKind::choose_game_folder:
         if (const auto chosen = ask_game_folder()) {
             // The new folder's languages: read again, the folder kept.
@@ -1742,13 +2004,238 @@ void LauncherWindow::carry_out(const Effect& effect) {
     }
 }
 
+void LauncherWindow::draw_disc(D2D1_SIZE_F size) {
+    const auto& page = disc_page_;
+    // One column in the middle, the mark of the project above it.
+    const auto width = std::min(size.width - 84.0f, 980.0f);
+    const auto left = (size.width - width) / 2, right = left + width;
+    draw_rail_light(target_.Get(), {0, 0, size.width, size.height});
+    draw_mark(d2d_.Get(), target_.Get(), {left, 26, left + 42, 68});
+    draw_text("PROJECT O\xCA\xBB"
+              "AHU",
+              kicker_format_.Get(), {left + 58, 23, right, 43}, kAccent);
+    draw_text(
+        page.first_install
+            ? (std::string(
+                  Text{"Installer Project Oʻahu", "Install Project Oʻahu"}.in(
+                      page.locale)))
+            : std::string(Text{"Installer le jeu depuis ma copie",
+                               "Install the game from my copy"}
+                              .in(page.locale)),
+              title_format_.Get(), {left + 58, 37, right, 78}, kText);
+    const bool running = page.view == DiscPage::View::running;
+    draw_text(page.hint(), body_format_.Get(),
+              {left, 92, right, running ? 135.0f : 158.0f},
+              page.message.empty() ? kDim : kTroubleText);
+    constexpr auto visible = DiscPage::page_rows;
+    const auto first = page.cursor / visible * visible;
+    const auto rows = page.rows(first, visible);
+    const auto stride = std::min(66.0f, (size.height - 230.0f) / 7.0f);
+    if (running) {
+        panel({left, 138, right, 146}, kPanel, 4);
+        const auto pct = static_cast<float>(page.progress % 101) / 100.0f;
+        if (pct > 0)
+            panel({left, 138, left + std::max(8.0f, width * pct), 146}, kAccent,
+                  4);
+    }
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto& row = rows[i];
+        const auto y = 170 + stride * static_cast<float>(i);
+        const D2D1_RECT_F rect{left, y, right, y + stride - 8};
+        const bool focused = first + i == page.cursor;
+        const bool play = row.primary && row.enabled;
+        panel(rect, play ? kPlayFill : focused ? kFocusFill : kPanel, kRound);
+        if (focused)
+            ring(rect, play ? kText : kAccent, 2, kRound);
+        const auto middle = (rect.top + rect.bottom) / 2;
+        const auto tint = row.enabled ? kText : kGreyed;
+        if (row.primary) {
+            draw_text(row.label, play_format_.Get(), rect, tint);
+        } else {
+            draw_text(row.icon, icon_format_.Get(),
+                      {left + 20, middle - 9, left + 46, middle + 12},
+                      focused ? kAccent : kDim);
+            const auto split = row.value.empty() ? right - 20 : left + 380;
+            draw_text(row.label, label_format_.Get(),
+                      {left + 56, middle - 11, split, middle + 14}, tint);
+            draw_text(row.choice ? "\u2039   " + row.value + "   \u203A"
+                                 : row.value,
+                      right_format_.Get(),
+                      {split + 12, middle - 10, right - 20, middle + 12},
+                      focused ? kText : kDim);
+        }
+        hits_.push_back({rect, HitKind::row, first + i});
+    }
+    const auto help = std::string(
+        Text{"A / Entrée   Choisir       B / Échap   Retour       LB / RB   "
+             "Page",
+             "A / Enter   Select       B / Esc   Back       LB / RB   Page"}
+            .in(page.locale));
+    draw_text(help, small_format_.Get(),
+              {left, size.height - 50, right - 110, size.height - 10}, kDim);
+    draw_text(std::format("{} / {}", page.cursor + 1, page.count()),
+              small_format_.Get(),
+              {right - 100, size.height - 50, right, size.height - 10}, kDim);
+}
+void LauncherWindow::begin_discovery() {
+    disc_cancel_ = false;
+    disc_done_ = false;
+    disc_progress_ = 0;
+    disc_page_.view = DiscPage::View::searching;
+    disc_page_.cursor = 0;
+    suggested_extraction_.clear();
+    discovery_ = {};
+    try {
+        disc_worker_ = std::thread([this, root = disc_page_.request.launcher] {
+            try {
+                discovery_ = disc::discover(root, disc_cancel_);
+                if (!disc_cancel_) {
+                    suggested_extraction_ = disc::suggest_extraction(root);
+                }
+            } catch (...) {
+                discovery_ = {};
+            }
+            disc_done_ = true;
+        });
+    } catch (const std::exception&) {
+        disc_page_.discovered({});
+    }
+}
+
+void LauncherWindow::poll_disc() {
+    if (!disc_worker_.joinable())
+        return;
+    if (disc_done_.load()) {
+        disc_worker_.join();
+        hits_.clear();
+        if (close_after_disc_) {
+            DestroyWindow(hwnd_);
+            return;
+        }
+        auto& page = disc_page_;
+        if (page.view == DiscPage::View::searching) {
+            if (!disc_cancel_ && !suggested_extraction_.empty()) {
+                page.request.destination = suggested_extraction_;
+                page.proposed_destination = true;
+            }
+            page.discovered(disc_cancel_ ? disc::Discovery{{}, {}, true}
+                                         : std::move(discovery_));
+            if (page.first_install)
+                page.choose_root(page.request.launcher);
+        } else {
+            page.finish(disc_result_);
+            if (page.automatic && !disc_cancel_ &&
+                page.view == DiscPage::View::finished) {
+                disc_input(Input::activate);
+                return;
+            }
+        }
+        invalidate();
+    } else if (const auto progress = disc_progress_.load();
+               progress != disc_page_.progress) {
+        disc_page_.progress = progress;
+        invalidate();
+    }
+}
+
+void LauncherWindow::disc_input(Input value) {
+    auto& page = disc_page_;
+    hits_.clear();
+    const auto action = page.input(value);
+    if (page.first_install) {
+        if (!page.open) {
+            DestroyWindow(hwnd_);
+            return;
+        }
+        if (action == DiscPage::Action::prepare) {
+            first_choice_ = page.request;
+            first_choice_->source = page.installed;
+            DestroyWindow(hwnd_);
+            return;
+        }
+    }
+    if (action == DiscPage::Action::install) {
+        if (game_folder_)
+            page.request.known_game = *game_folder_;
+        page.request.create_destination = page.proposed_destination;
+        disc_done_ = false;
+        disc_cancel_ = false;
+        disc_progress_ = 0;
+        try {
+            disc_worker_ = std::thread([this, request = page.request] {
+                try {
+                    auto port = disc::windows_port();
+                    disc_result_ = disc::install(
+                        *port, request, disc_cancel_, [this](disc::Progress p) {
+                            disc_progress_ =
+                                static_cast<unsigned>(p.step) * 101u +
+                                p.percent;
+                        });
+                } catch (...) {
+                    disc_result_ = {disc::Issue::write};
+                }
+                disc_done_ = true;
+            });
+        } catch (const std::exception&) {
+            page.finish({disc::Issue::write});
+        }
+    } else if (action == DiscPage::Action::cancel) {
+        disc_cancel_ = true;
+    } else if (action == DiscPage::Action::prepare) {
+        std::string error;
+        auto options = values_;
+        if (state_.game_running || !state_.can_install_disc ||
+            path_exists(context_.root / L"installation.json") ||
+            !holds_audited_game(page.installed) || !options_writable_ ||
+            !options.set("gameplay.language",
+                         disc::languages[page.language].code) ||
+            !keep_game_folder(context_.root, page.installed, true, error) ||
+            !write_file_atomically(options_file_, options.write(), error)) {
+            page.message =
+                std::string(Text{"Préparation impossible. Vérifiez le "
+                                 "dossier du jeu et les droits du lanceur.",
+                                 "Cannot prepare. Check the game folder "
+                                 "and launcher permissions."}
+                                .in(page.locale));
+        } else {
+            values_ = std::move(options);
+            game_folder_ = page.installed;
+            game_folder_source_ = GameFolderSource::chosen;
+            show_game_folder();
+            read_game_languages();
+            ask_game_folder_next_ = false;
+            page.open = false;
+            state_.page = Page::home;
+            state_.rail_focus = false;
+            state_.focus = 0;
+            start_prepare();
+        }
+    }
+    invalidate();
+}
+
 void LauncherWindow::input(Input value) {
+    if (disc_page_.open) {
+        disc_input(value);
+        return;
+    }
     carry_out(handle_input(state_, value, values_, capabilities_));
     follow_games_page();
     invalidate();
 }
 
 void LauncherWindow::click(float x, float y) {
+    if (disc_page_.open) {
+        for (const auto hit : hits_) {
+            if (hit.kind == HitKind::row && contains(hit.rect, x, y) &&
+                hit.index < disc_page_.count()) {
+                disc_page_.cursor = hit.index;
+                disc_input(Input::activate);
+                return;
+            }
+        }
+        return;
+    }
     for (auto it = hits_.rbegin(); it != hits_.rend(); ++it) {
         if (!contains(it->rect, x, y))
             continue;
@@ -1763,11 +2250,11 @@ void LauncherWindow::click(float x, float y) {
             return;
         case HitKind::row: {
             // A click on an option shows its explanation; only the arrows
-            // change it.
+            // change it. The home page has neither: a click changes it.
             state_.rail_focus = false;
             state_.focus = it->index;
             const auto rows = rows_of(state_);
-            if (it->index < rows.size() &&
+            if (it->index < rows.size() && state_.page != Page::home &&
                 rows[it->index].kind == RowKind::option)
                 invalidate();
             else
@@ -1788,6 +2275,11 @@ void LauncherWindow::click(float x, float y) {
             invalidate();
             return;
         }
+        case HitKind::retry_direct:
+            state_.rail_focus = false;
+            state_.focus = it->index;
+            input(Input::activate);
+            return;
         case HitKind::previous_choice:
         case HitKind::next_choice:
             state_.rail_focus = false;
@@ -1802,6 +2294,8 @@ void LauncherWindow::click(float x, float y) {
 }
 
 void LauncherWindow::start_update(bool apply) {
+    if (disc_page_.open)
+        return;
     if (worker_.joinable() || closing_)
         return;
     // Never during a game or while the player prepares the game: the
@@ -1950,6 +2444,8 @@ void LauncherWindow::finish_update() {
 // start, and with which capabilities of the mod. Runs in the background and
 // stops when the window closes.
 void LauncherWindow::start_player_check() {
+    if (disc_page_.open)
+        return;
     if (player_worker_.joinable() || closing_)
         return;
     const auto root = context_.root;
@@ -1984,6 +2480,7 @@ void LauncherWindow::finish_player_check() {
     capabilities_.names = checked->capabilities;
     declare_launcher_capabilities();
     state_.play_available = checked->can_play;
+    state_.can_install_disc = false;
     state_.prepare_needed = false;
     player_retry_ = false;
     switch (play_gate(checked->can_play, checked->reason, checked->code)) {
@@ -1991,6 +2488,8 @@ void LauncherWindow::finish_player_check() {
         state_.play_reason = {};
         break;
     case PlayGate::prepare:
+        state_.can_install_disc =
+            !path_exists(context_.root / L"installation.json");
         // The game copy and the profile come first: Play prepares them.
         state_.prepare_needed = true;
         state_.play_available = true;
@@ -2012,7 +2511,9 @@ void LauncherWindow::finish_player_check() {
     case PlayGate::refused:
         // Keep the original French and explain the code in English.
         play_reason_fr_ = "Jouer n'est pas possible : " + checked->message;
-        play_reason_en_ = "Cannot play. " + player_refusal_en(checked->code);
+        refusal_code_ = checked->code;
+        preparation_refused_ = false;
+        refresh_refusal();
         state_.play_reason = {play_reason_fr_, play_reason_en_};
         break;
     case PlayGate::retry:
@@ -2070,10 +2571,35 @@ void LauncherWindow::declare_launcher_capabilities() {
         capabilities_.names.emplace_back(kDiscordCapability);
 }
 
-// Starts a session with the options shown. By default the launcher then
-// closes, as the game takes the screen; otherwise it stays, its game options
-// greyed, until the session ends. Never during an update.
+OptionValues LauncherWindow::session_values() {
+    auto options = values_;
+    const auto* setting = find_option("controls.wheel");
+    if (!wheel_.setup() || !setting || !capabilities_.has("wheel") ||
+        options.value(*setting) == "off")
+        return options;
+    for (const auto& key : wheel_.setup()->devices) {
+        if (key.bus != input::wheel::DeviceKey::Bus::xbox_manual)
+            continue;
+        // A slot gives no serial number. Never reserve an ordinary controller
+        // on the strength of the previous session alone.
+        const auto text =
+            widen(local_format(state_.language,
+                               "Is the wheel still on XInput slot {}? Choose "
+                               "No to play without the wheel.",
+                               unsigned(key.rank) + 1));
+        if (MessageBoxW(hwnd_, text.c_str(), kTitle,
+                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES) {
+            options.set("controls.wheel", "off");
+            break;
+        }
+    }
+    return options;
+}
+
+// Starts a session with the options shown. Never during an update.
 void LauncherWindow::start_session() {
+    if (disc_page_.open)
+        return;
     if (preparing_shaders_ || closing_ || state_.game_running ||
         !state_.play_available)
         return;
@@ -2100,8 +2626,9 @@ void LauncherWindow::start_session() {
     // The screen as it is now.
     measure_screen();
     preparing_shaders_ = true;
+    const auto selected = session_values();
     const auto options =
-        write_play_options(context_.root, Target::retail_166a, values_,
+        write_play_options(context_.root, Target::retail_166a, selected,
                            capabilities_, error, hwnd_);
     preparing_shaders_ = false;
     if (closing_ || !IsWindow(hwnd_)) {
@@ -2134,7 +2661,7 @@ void LauncherWindow::start_session() {
     // The options of this launch: the next one counts its changes from them
     // once this session ended normally.
     const auto retained =
-        retained_options(Target::retail_166a, values_, capabilities_);
+        retained_options(Target::retail_166a, selected, capabilities_);
     if (!hold_launched_options(context_.root, Target::retail_166a, *options,
                                retained, started.report, error) &&
         context_.updater.log != nullptr)
@@ -2257,6 +2784,7 @@ void LauncherWindow::finish_prepare() {
     const auto end = prepare_end(report->result);
     if (end == PrepareEnd::check_again) {
         state_.prepare_needed = false;
+        state_.can_install_disc = false;
         state_.play_reason = kChecking;
         // The new copy of the game: its languages are read again.
         find_local_choices();
@@ -2274,13 +2802,22 @@ void LauncherWindow::finish_prepare() {
         state_.play_available = true;
         const auto& code = report->code;
         const std::string why =
-            !report->message.empty()       ? report->message
+            code == "game-not-supported"
+                ? "le programme de cette copie diffère de l’original requis, "
+                  "Test Drive Unlimited PC 1.66 A"
+            : !report->message.empty()     ? report->message
             : code == "player-missing"     ? "le mode joueur manque"
             : code == "player-not-started" ? "le mode joueur n'a pas démarré"
             : code == "player-no-report"   ? "le mode joueur n'a rien rapporté"
                                            : "raison " + code;
         play_reason_fr_ = "La préparation du jeu n'a pas abouti : " + why;
-        play_reason_en_ = "Game setup stopped. " + player_refusal_en(code);
+        refusal_code_ = code;
+        preparation_refused_ = true;
+        refresh_refusal();
+        if (code == "game-not-supported" && state_.can_install_disc) {
+            play_reason_fr_ += ". Dans Jouabilité, « Installer le jeu depuis "
+                               "ma copie » peut la réparer";
+        }
         state_.play_reason = {play_reason_fr_, play_reason_en_};
         if (context_.updater.log != nullptr)
             context_.updater.log->line("game preparation: " + report->result +
@@ -2429,6 +2966,7 @@ void LauncherWindow::end_session(bool closing) {
         show_last_session(*last);
     if (own)
         record_game();
+    take_game_choices();
     // The game just played joins the list, unless one is being read.
     if (state_.page == Page::games && !state_.game_open)
         list_games();
@@ -2461,15 +2999,25 @@ void LauncherWindow::end_session(bool closing) {
 // installation where the player mode keeps the record of the session: short
 // enough for the line.
 void LauncherWindow::show_last_session(const PlayerReport& report) {
+    if (!shown_report_ || &report != &*shown_report_)
+        shown_report_ = report;
     std::string folder;
     if (!report.session.empty())
         folder = "joueur\\sessions\\" + report.session;
-    auto line =
-        session_line(report.result, report.code, report.message, folder);
+    auto line = session_line(report.result, report.code, report.message, folder,
+                             state_.language);
     // The English line sends the player to the log: the reason is there.
-    if (context_.updater.log != nullptr && report.result == "refused")
+    if ((!shown_report_ || &report != &*shown_report_) &&
+        context_.updater.log != nullptr && report.result == "refused")
         context_.updater.log->line("last session refused: " + report.code +
                                    " " + report.message);
+    renderer_code_ = report.renderer;
+    renderer_fr_ = renderer_status(report.renderer, true);
+    renderer_en_ = renderer_status(report.renderer, false, state_.language);
+    if (!renderer_fr_.empty() && report.result == "ok") {
+        line.fr = renderer_fr_ + " " + line.fr;
+        line.en = renderer_en_ + " " + line.en;
+    }
     last_session_fr_ = std::move(line.fr);
     last_session_en_ = std::move(line.en);
     state_.last_session = {last_session_fr_, last_session_en_};
@@ -2605,7 +3153,7 @@ void LauncherWindow::show_game_folder(std::string_view refused_fr,
     if (game_folder_) {
         const auto path = narrow(game_folder_->wstring());
         fr = "Dossier du jeu : " + path + " (changer)";
-        en = "Game folder: " + path + " (change)";
+        en = local_format(state_.language, "Game folder: {} (change)", path);
         std::string missing;
         for (const auto& name : missing_companions(*game_folder_))
             missing += (missing.empty() ? "" : ", ") + name;
@@ -2615,8 +3163,10 @@ void LauncherWindow::show_game_folder(std::string_view refused_fr,
             // start: said before the game is prepared.
             fr += ". Installation incomplète, il manque " + missing +
                   " : le jeu pourrait ne pas démarrer.";
-            en += ". Incomplete installation, missing " + missing +
-                  ": the game may not start.";
+            en += ". " + local_format(state_.language,
+                                      "Incomplete installation, missing {}: "
+                                      "the game may not start.",
+                                      missing);
             log("game folder incomplete: " + missing);
         }
     } else if (searching_) {
@@ -2638,7 +3188,9 @@ void LauncherWindow::show_game_folder(std::string_view refused_fr,
     game_folder_en_ =
         refused_en.empty()
             ? en
-            : "Folder refused: it " + std::string(refused_en) + ". " + en;
+            : std::string(translated(state_.language, "Folder refused")) +
+                  ": " + std::string(translated(state_.language, refused_en)) +
+                  ". " + std::string(translated(state_.language, en));
     state_.game_folder = {game_folder_fr_, game_folder_en_};
     invalidate();
 }
@@ -2696,14 +3248,28 @@ std::optional<std::filesystem::path> LauncherWindow::ask_game_folder() {
         fr = "n'est pas sur un disque local";
         en = "is not on a local disk";
     } else if (folders_overlap(*chosen, context_.root)) {
-        fr = "est celui de Projet Oʻahu, pas celui du jeu";
-        en = "is Projet Oʻahu's, not the game's";
+        fr = "est celui de Project Oʻahu, pas celui du jeu";
+        en = "is Project Oʻahu's, not the game's";
     } else if (!holds_game(*chosen)) {
         fr = "ne contient pas Test Drive Unlimited";
         en = "does not hold Test Drive Unlimited";
     } else if (!holds_audited_game(*chosen)) {
         // The player mode would refuse it at the start: said now, with why.
-        other = other_program_text(game_program_size(*chosen));
+        const auto size = game_program_size(*chosen);
+        other = other_program_text(size);
+        if (state_.language != Language::english)
+            other.en = local_format(
+                state_.language,
+                "Modified program ({} bytes, original 1.66 A has {} bytes)",
+                size, tdur::game::audited_executable_size);
+        if (state_.can_install_disc) {
+            other.fr += ". « Installer le jeu depuis ma copie » peut le "
+                        "réparer";
+            other.en +=
+                ". " +
+                std::string(translated(state_.language,
+                                       "Repair from your copy in Gameplay."));
+        }
         fr = other.fr;
         en = other.en;
     } else if (!keep_game_folder(context_.root, *chosen, true, error)) {
@@ -2747,7 +3313,8 @@ void LauncherWindow::measure_screen() {
     offered.push_back(
         {"desktop",
          std::format("Celle de l'écran ({} x {})", size->width, size->height),
-         std::format("The screen's ({} x {})", size->width, size->height)});
+         local_format(state_.language, "The screen's ({} x {})", size->width,
+                      size->height)});
     for (const auto& mode : usable) {
         if (mode.width == size->width && mode.height == size->height)
             continue;
@@ -2784,13 +3351,13 @@ void LauncherWindow::start_uninstall() {
     if (FindWindowW(launcher_class.c_str(), nullptr) != nullptr) {
         refused.code = "launcher-open";
         show_uninstall_result(UninstallPhase::stopped,
-                              uninstall_result_text(refused, root));
+            uninstall_result_text(refused, root, state_.language));
         return;
     }
     if (session_running(context_.root)) {
         refused.code = "game-running";
         show_uninstall_result(UninstallPhase::stopped,
-                              uninstall_result_text(refused, root));
+            uninstall_result_text(refused, root, state_.language));
         return;
     }
     std::string error;
@@ -2803,7 +3370,7 @@ void LauncherWindow::start_uninstall() {
     refused.code = "hand-over";
     refused.detail = error;
     show_uninstall_result(UninstallPhase::stopped,
-                          uninstall_result_text(refused, root));
+        uninstall_result_text(refused, root, state_.language));
 }
 
 // Stage two: the removal runs beside the window, which shows how it ended.
@@ -2841,7 +3408,8 @@ void LauncherWindow::finish_removal() {
         return;
     show_uninstall_result(
         outcome->ok ? UninstallPhase::done : UninstallPhase::stopped,
-        uninstall_result_text(*outcome, narrow(context_.root.wstring())));
+        uninstall_result_text(*outcome, narrow(context_.root.wstring()),
+                              state_.language));
 }
 
 void LauncherWindow::poll_pad() {
@@ -2852,7 +3420,15 @@ void LauncherWindow::poll_pad() {
     }
     const ULONGLONG now = GetTickCount64();
     XINPUT_STATE pad{};
-    if (pad_index_ && XInputGetState(*pad_index_, &pad) != ERROR_SUCCESS)
+    const auto available = [&](DWORD slot) {
+        if ((state_.page == Page::wheel && wheel_.using_slot(slot)) ||
+            XInputGetState(slot, &pad) != ERROR_SUCCESS)
+            return false;
+        XINPUT_CAPABILITIES caps{};
+        return XInputGetCapabilities(slot, 0, &caps) == ERROR_SUCCESS &&
+               caps.SubType != XINPUT_DEVSUBTYPE_WHEEL;
+    };
+    if (pad_index_ && !available(*pad_index_))
         pad_index_.reset();
     if (!pad_index_) {
         // Probing absent controllers is slow: once a second at most.
@@ -2860,7 +3436,7 @@ void LauncherWindow::poll_pad() {
             return;
         pad_scan_at_ = now + 1000;
         for (DWORD index = 0; index < XUSER_MAX_COUNT; ++index) {
-            if (XInputGetState(index, &pad) == ERROR_SUCCESS) {
+            if (available(index)) {
                 pad_index_ = index;
                 break;
             }
@@ -2987,6 +3563,13 @@ LRESULT LauncherWindow::handle(UINT message, WPARAM wparam, LPARAM lparam) {
             measure_screen();
         return 0;
     case WM_CLOSE:
+        if (disc_worker_.joinable()) {
+            close_after_disc_ = true;
+            disc_cancel_ = true;
+            disc_page_.cancelling = true;
+            invalidate();
+            return 0;
+        }
         // The removal of stage two runs to its end, its window with it.
         if (state_.uninstall == UninstallPhase::running)
             return 0;
@@ -3047,6 +3630,9 @@ LRESULT LauncherWindow::handle(UINT message, WPARAM wparam, LPARAM lparam) {
     }
     case WM_TIMER:
         if (wparam == kPadTimer) {
+            poll_disc();
+            if (closing_)
+                return 0;
             poll_pad();
             poll_wheel();
         } else if (wparam == kHealthTimer) {
@@ -3109,13 +3695,15 @@ LRESULT LauncherWindow::handle(UINT message, WPARAM wparam, LPARAM lparam) {
         return 0;
     case WM_MOUSEWHEEL:
         // Over an open log, the wheel always scrolls the log.
-        if (state_.page == Page::games && state_.game_open) {
+        if (!disc_page_.open && state_.page == Page::games &&
+            state_.game_open) {
             state_.rail_focus = false;
             state_.focus = rows_of(state_).size() - 1;
         }
         input(GET_WHEEL_DELTA_WPARAM(wparam) > 0 ? Input::up : Input::down);
         return 0;
     case WM_DESTROY:
+        disc_cancel_ = true;
         if (painted_)
             write_health();
         closing_ = true;
@@ -3127,6 +3715,32 @@ LRESULT LauncherWindow::handle(UINT message, WPARAM wparam, LPARAM lparam) {
         break;
     }
     return DefWindowProcW(hwnd_, message, wparam, lparam);
+}
+
+std::optional<disc::Request>
+LauncherWindow::first_page(const disc::Path& proposal,
+                           const disc::Path& documents) {
+    state_.language = system_language();
+    disc_page_.open = true;
+    disc_page_.first_install = true;
+    disc_page_.select_language(state_.language);
+    disc_page_.documents = documents;
+    disc_page_.suggested = proposal;
+    disc_page_.request.launcher = proposal;
+    disc_page_.view = DiscPage::View::searching;
+    if (!create_resources() ||
+        !open_window(std::wstring(kClassName) + L"-setup")) {
+        show_message(kDirect2dUnavailable);
+        return {};
+    }
+    begin_discovery();
+    MSG message{};
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    stop_disc();
+    return first_choice_;
 }
 
 int LauncherWindow::run() {
@@ -3183,6 +3797,8 @@ int LauncherWindow::run() {
     state_.play_available = false;
     state_.play_reason = kChecking;
     load_history();
+    if (!session_running(context_.root))
+        take_game_choices();
     if (const auto last = last_session(context_.root))
         show_last_session(*last);
     state_.update.installed = to_string(context_.installed);
@@ -3350,8 +3966,20 @@ int LauncherWindow::run_uninstall(const std::wstring& class_name) {
 
 bool LauncherWindow::render_to_png(const PreviewRequest& request,
                                    std::string& error) {
+    if (request.disc_setup) {
+        disc_page_.open = true;
+        disc_page_.select_language(request.language);
+        disc_page_.request.source = L"D:\\";
+        disc_page_.request.destination = L"G:\\Games\\New";
+        disc_page_.cursor = 4;
+        if (request.disc_refusal)
+            disc_page_.finish(
+                {disc::Issue::program_hash, std::string(64, 'a')});
+    }
     state_.page = request.page;
     state_.language = request.language;
+    values_.set("launcher.language",
+                std::string(language_code(request.language)));
     state_.focus = request.focus;
     state_.rail_focus = request.rail_focus;
     state_.update = request.update;
@@ -3454,6 +4082,12 @@ bool LauncherWindow::render_to_png(const PreviewRequest& request,
 
 } // namespace
 
+std::optional<disc::Request> first_install_page(const disc::Path& proposal,
+                                                const disc::Path& documents) {
+    LauncherWindow window(WindowContext{});
+    return window.first_page(proposal, documents);
+}
+
 int run_window(WindowContext context) {
     LauncherWindow window(std::move(context));
     return window.run();
@@ -3469,7 +4103,7 @@ Language system_language() { return choose_language("auto", user_languages()); }
 
 void show_message(std::string_view french, std::string_view english) {
     const std::wstring message =
-        widen(system_language() == Language::french ? french : english);
+        widen(Text{french, english}.in(system_language()));
     MessageBoxW(nullptr, message.c_str(), kTitle, MB_OK | MB_ICONERROR);
 }
 

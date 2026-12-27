@@ -1,4 +1,4 @@
-// ProjetOahu.exe, the bootstrap of Projet Oahu: the only
+// ProjetOahu.exe, the bootstrap of Project Oahu: the only
 // fixed file of an installation and the target of its shortcuts. It starts
 // the launcher of the current version. After an update, that version is on
 // trial: the bootstrap waits for the launcher's health file, then confirms
@@ -10,6 +10,8 @@
 #include "tdur/launcher/command_line.hpp"
 #include "tdur/launcher/install_state.hpp"
 #include "tdur/launcher/json.hpp"
+#include "tdur/launcher/options.hpp"
+#include "tdur/launcher/system_preferences.hpp"
 #include "tdur/launcher/updater.hpp"
 
 #include <windows.h>
@@ -31,34 +33,6 @@ constexpr bool kFixture = false;
 
 constexpr unsigned kReleaseTrialSeconds = 90;
 
-#if !defined(TDUR_LAUNCHER_FIXTURE)
-// French when Windows lists French among the user's languages.
-bool french_preferred() {
-    ULONG count = 0;
-    ULONG size = 0;
-    if (!GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &count, nullptr,
-                                     &size) ||
-        size == 0)
-        return false;
-    std::wstring buffer(size, L'\0');
-    if (!GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &count, buffer.data(),
-                                     &size))
-        return false;
-    for (std::size_t start = 0; start < buffer.size();) {
-        const auto end = buffer.find(L'\0', start);
-        if (end == std::wstring::npos || end == start)
-            break;
-        const std::wstring_view tag(buffer.data() + start, end - start);
-        if (tag.size() >= 2 && (tag[0] == L'f' || tag[0] == L'F') &&
-            (tag[1] == L'r' || tag[1] == L'R') &&
-            (tag.size() == 2 || tag[2] == L'-'))
-            return true;
-        start = end + 1;
-    }
-    return false;
-}
-#endif
-
 // The release build has no console: a start that stops tells the player
 // why. The test variant only logs.
 int stopped(int code) {
@@ -66,44 +40,47 @@ int stopped(int code) {
     return code;
 #else
     const char* french =
-        "Projet Oʻahu ne peut pas démarrer. Le détail est dans le dossier "
+        "Project Oʻahu ne peut pas démarrer. Le détail est dans le dossier "
         "etat\\journaux de l'installation.";
-    const char* english = "Projet Oʻahu cannot start. Details are in the "
+    const char* english = "Project Oʻahu cannot start. Details are in the "
                           "etat\\journaux folder of the installation.";
     if (code == 2) {
-        french = "Projet Oʻahu n'est pas encore installé dans ce dossier.";
-        english = "Projet Oʻahu is not installed in this folder yet.";
+        french = "Project Oʻahu n'est pas encore installé dans ce dossier.";
+        english = "Project Oʻahu is not installed in this folder yet.";
     } else if (code == 8) {
         french = "Le lanceur de l'archive n'a pas démarré : décompressez de "
                  "nouveau l'archive téléchargée.";
         english = "The archive's launcher did not start: extract the "
                   "downloaded archive again.";
     } else if (code == 7) {
-        french = "Projet Oʻahu ne démarre pas : d'autres comptes de ce PC "
+        french = "Project Oʻahu ne démarre pas : d'autres comptes de ce PC "
                  "peuvent modifier son dossier. Installez-le dans votre "
                  "dossier utilisateur.";
-        english = "Projet Oʻahu does not start: other accounts of this PC "
+        english = "Project Oʻahu does not start: other accounts of this PC "
                   "can change its folder. Install it in your user folder.";
     } else if (code == 9) {
-        french = "Projet Oʻahu ne peut pas se désinstaller : son lanceur ne "
+        french = "Project Oʻahu ne peut pas se désinstaller : son lanceur ne "
                  "démarre pas. Supprimez le dossier de l'installation à la "
                  "main, en gardant son dossier joueur si vous voulez garder "
                  "votre progression.";
-        english = "Projet Oʻahu cannot uninstall: its launcher does not "
+        english = "Project Oʻahu cannot uninstall: its launcher does not "
                   "start. Delete the installation folder by hand, keeping its "
                   "joueur folder to keep your progress.";
     } else if (code == 10) {
-        french = "Projet Oʻahu ne se désinstalle pas lui-même : d'autres "
+        french = "Project Oʻahu ne se désinstalle pas lui-même : d'autres "
                  "comptes de ce PC peuvent modifier son dossier. Supprimez le "
                  "dossier de l'installation à la main, en gardant son dossier "
                  "joueur si vous voulez garder votre progression.";
-        english = "Projet Oʻahu does not uninstall itself: other accounts of "
+        english = "Project Oʻahu does not uninstall itself: other accounts of "
                   "this PC can change its folder. Delete the installation "
                   "folder by hand, keeping its joueur folder to keep your "
                   "progress.";
     }
-    const std::wstring text = widen(french_preferred() ? french : english);
-    MessageBoxW(nullptr, text.c_str(), L"Projet Oʻahu", MB_OK | MB_ICONERROR);
+    auto list = preferred_languages();
+    list.push_back(display_language());
+    const std::wstring text =
+        widen(Text{french, english}.in(choose_language("auto", list)));
+    MessageBoxW(nullptr, text.c_str(), L"Project Oʻahu", MB_OK | MB_ICONERROR);
     return code;
 #endif
 }

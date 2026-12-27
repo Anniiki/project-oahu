@@ -1,4 +1,5 @@
 #pragma once
+#include "tdur/launcher/options.hpp"
 
 // The games played, as their session folders keep them (new policy):
 // how each one ended and what the mod wrote in its log, shown by the
@@ -77,7 +78,7 @@ std::uint64_t session_start_ms(std::string_view name);
 std::string game_end_text(GameEnd end, bool french);
 // "25/12, 02:10: ended normally", in local time.
 std::string game_title(const PlayedSession& game, int utc_offset_minutes,
-                       bool french);
+                       bool french, Language locale = Language::english);
 
 std::filesystem::path session_folder(const std::filesystem::path& root);
 // The sessions kept by the player mode, the last one first. The one being

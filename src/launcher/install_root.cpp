@@ -1,5 +1,8 @@
 #include "tdur/launcher/install_root.hpp"
 
+#include "tdur/launcher/game_folder.hpp"
+#include "tdur/launcher/platform.hpp"
+
 #include <windows.h>
 
 #include <objbase.h>
@@ -71,7 +74,7 @@ bool safe_parts(std::wstring_view relative) {
 std::optional<fs::path> known_folder(REFKNOWNFOLDERID id) {
     PWSTR text = nullptr;
     const HRESULT result =
-        SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, nullptr, &text);
+        SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, nullptr, &text);
     std::optional<fs::path> folder;
     if (SUCCEEDED(result) && text != nullptr)
         folder = fs::path(text);
@@ -82,8 +85,13 @@ std::optional<fs::path> known_folder(REFKNOWNFOLDERID id) {
 RootCandidate facts_of(const fs::path& path) {
     RootCandidate candidate;
     candidate.path = path;
+    if (!path.is_absolute() || path.root_name().native().size() != 2 ||
+        path.native()[1] != L':')
+        return candidate;
     const std::wstring drive = path.root_name().native() + L"\\";
     candidate.fixed_local_volume = GetDriveTypeW(drive.c_str()) == DRIVE_FIXED;
+    if (!candidate.fixed_local_volume)
+        return candidate;
     ULARGE_INTEGER available{};
     if (GetDiskFreeSpaceExW(drive.c_str(), &available, nullptr, nullptr))
         candidate.free_bytes = available.QuadPart;
@@ -130,6 +138,10 @@ std::string_view describe(RootRefusal refusal) {
         return "inside-documents";
     case RootRefusal::contains_documents:
         return "contains-documents";
+    case RootRefusal::occupied:
+        return "occupied";
+    case RootRefusal::system_folder:
+        return "system-folder";
     case RootRefusal::not_enough_space:
         return "not-enough-space";
     }
@@ -175,6 +187,38 @@ RootRefusal check_install_root(const RootCandidate& candidate,
     return RootRefusal::none;
 }
 
+RootCandidate root_facts(const fs::path& path) { return facts_of(path); }
+
+RootRefusal check_new_root(const RootCandidate& candidate, const fs::path& game,
+                           const fs::path& documents,
+                           std::uint64_t required_bytes) {
+    const auto refusal = check_install_root(candidate, game, documents, 0);
+    if (refusal != RootRefusal::none)
+        return refusal;
+    const auto& path = candidate.path;
+    if (path_exists(path) || !is_plain_directory(path.parent_path()))
+        return RootRefusal::occupied;
+    const auto full = long_form(path);
+    for (const auto* id : {&FOLDERID_Windows, &FOLDERID_ProgramFiles,
+                           &FOLDERID_ProgramFilesX86}) {
+        const auto system = known_folder(*id);
+        if (!system || inside(full, *system))
+            return RootRefusal::system_folder;
+    }
+    for (auto at = path.parent_path(); at != at.root_path();
+         at = at.parent_path()) {
+        if (path_exists(at / kGameProgramName) ||
+            path_exists(at / L"installation.json") ||
+            same_ignoring_case(at.filename().native(), kRootFolderName))
+            return RootRefusal::inside_game;
+    }
+    if (!same_ignoring_case(full.native(), path.native()))
+        return RootRefusal::not_absolute;
+    if (candidate.free_bytes < required_bytes)
+        return RootRefusal::not_enough_space;
+    return RootRefusal::none;
+}
+
 RootChoice choose_install_root(std::span<const RootCandidate> candidates,
                                const fs::path& game, const fs::path& documents,
                                std::uint64_t required_bytes) {
@@ -200,7 +244,8 @@ existing_installation(std::span<const RootCandidate> candidates) {
                 (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
     };
     for (const auto& candidate : candidates) {
-        if (plain_file(candidate.path / L"etat" / L"courant.json"))
+        if (is_plain_directory(candidate.path / L"etat") &&
+            plain_file(candidate.path / L"etat" / L"courant.json"))
             return ExistingRoot{candidate.path, false};
     }
     for (const auto& candidate : candidates) {
@@ -262,6 +307,12 @@ std::uint64_t space_for_game_copy(const std::optional<fs::path>& game) {
             continue;
         }
         std::error_code entry_code;
+        const auto attributes = GetFileAttributesW(it->path().c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES ||
+            (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            it.disable_recursion_pending();
+            continue;
+        }
         if (!it->is_regular_file(entry_code))
             continue;
         const auto bytes = it->file_size(entry_code);

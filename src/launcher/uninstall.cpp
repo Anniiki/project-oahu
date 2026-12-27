@@ -438,7 +438,8 @@ bool refresh_uninstall_entry(const RegistrationPlaces& places,
     std::uint64_t bytes = 0;
     const auto existing = read_uninstall_entry(places);
     if (existing && same_path(fs::path(existing->install_location), root)) {
-        if (!resize && existing->display_version == widen(version))
+        if (!resize && existing->display_version == widen(version) &&
+            existing->display_name == kDisplayName)
             return true;
         bytes = static_cast<std::uint64_t>(existing->estimated_size_kb) * 1024;
     }
@@ -446,6 +447,31 @@ bool refresh_uninstall_entry(const RegistrationPlaces& places,
         bytes = tree_bytes(root);
     return write_uninstall_entry(
         places, uninstall_entry_for(root, version, bytes), error);
+}
+
+bool rename_former_shortcuts(const RegistrationPlaces& places,
+                             const fs::path& root, std::string& error) {
+    const fs::path bootstrap = root / widen(kBootstrapFileName);
+    bool ok = true;
+    for (const auto& folder : {places.desktop, places.programs}) {
+        const fs::path former = folder / kFormerShortcutFileName;
+        const auto target = shortcut_target(former);
+        if (!target || !same_path(*target, bootstrap))
+            continue;
+        const fs::path link = folder / kShortcutFileName;
+        if (path_exists(link)) {
+            // Another installation's, or one that starts nothing: the former
+            // shortcut, which still works, is not given up for it.
+            const auto present = shortcut_target(link);
+            if (!present || !same_path(*present, bootstrap))
+                continue;
+        } else if (!create_shortcut(link, bootstrap, error)) {
+            ok = false;
+            continue;
+        }
+        ok = remove_shortcut_to(former, bootstrap, error) && ok;
+    }
+    return ok;
 }
 
 std::optional<fs::path> program_running_under(const fs::path& root) {
@@ -757,25 +783,26 @@ UninstallOutcome uninstall_installation(const UninstallRequest& request) {
     }
     for (const auto& folder :
          {request.places.desktop, request.places.programs}) {
-        const fs::path link = folder / kShortcutFileName;
-        await_release(link);
-        if (!remove_shortcut_to(link, bootstrap, error)) {
-            note(error);
-            registrations.push_back(narrow(link.wstring()));
+        for (const auto name : {kShortcutFileName, kFormerShortcutFileName}) {
+            const fs::path link = folder / name;
+            await_release(link);
+            if (!remove_shortcut_to(link, bootstrap, error)) {
+                note(error);
+                registrations.push_back(narrow(link.wstring()));
+            }
         }
     }
     if (!remove_uninstall_entry(request.places, root, error)) {
         note(error);
         registrations.emplace_back("uninstall entry");
     }
-    // Inside the root when it is the default one, else beside it.
-    if (!request.shader_programs.empty()) {
+    // A custom installation does not own the account's external cache.
+    if (!request.shader_programs.empty() &&
+        same_path(request.shader_programs, root / L"programs")) {
         if (!remove_tree(request.shader_programs, error)) {
             note(error);
             registrations.push_back(narrow(request.shader_programs.wstring()));
         }
-        // Its folder too, unless it holds something else.
-        RemoveDirectoryW(request.shader_programs.parent_path().c_str());
     }
     // Removed when nothing is left in it: a kept profile stays there.
     RemoveDirectoryW(root.c_str());

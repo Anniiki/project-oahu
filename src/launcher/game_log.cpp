@@ -296,11 +296,13 @@ std::string game_end_text(GameEnd end, bool french) {
 }
 
 std::string game_title(const PlayedSession& game, int utc_offset_minutes,
-                       bool french) {
-    const std::string end =
+                       bool french, Language locale) {
+    std::string end =
         !game.recovered ? game_end_text(game.end, french)
         : french        ? "partie précédente interrompue, retrouvée à ce moment"
                         : "earlier game interrupted, found at this time";
+    if (!french && locale != Language::english)
+        end = translated(locale, end);
     if (game.start_ms == 0)
         return game.name + ": " + end;
     namespace c = std::chrono;

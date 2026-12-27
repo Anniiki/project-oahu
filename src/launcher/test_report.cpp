@@ -4,6 +4,7 @@
 #include "tdur/launcher/json.hpp"
 #include "tdur/launcher/platform.hpp"
 #include "tdur/launcher/player.hpp"
+#include "tdur/launcher/renderer_status.hpp"
 
 #include <windows.h>
 
@@ -19,7 +20,10 @@ namespace tdur::launcher {
 namespace fs = std::filesystem;
 namespace {
 
-constexpr std::string_view kMeasureTitle = "Projet O'ahu performance report";
+constexpr std::string_view kMeasureTitle = "Project O'ahu performance report";
+// The same report, written up to version 0.1.3.
+constexpr std::string_view kFormerMeasureTitle =
+    "Projet O'ahu performance report";
 
 // A word of a report: letters, digits and a few signs, never a path.
 bool plain(std::string_view text) {
@@ -222,6 +226,10 @@ std::string session_summary(std::string_view report_json) {
         return out;
     if (const auto session = word(*details, "session"); !session.empty())
         out = session + ": " + out;
+    if (const auto renderer =
+            renderer_status(word(*details, "renderer"), false);
+        !renderer.empty())
+        out += ", " + renderer;
     if (const auto end = word(*details, "end_reason"); !end.empty())
         out += ", end " + end;
     if (const auto* exit = json::find(*details, "exit_code"))
@@ -236,7 +244,8 @@ std::string session_summary(std::string_view report_json) {
 }
 
 std::string shareable_measure(std::string_view text) {
-    if (!text.starts_with(kMeasureTitle))
+    if (!text.starts_with(kMeasureTitle) &&
+        !text.starts_with(kFormerMeasureTitle))
         return {};
     text = text.substr(0, kMeasureBytes);
     std::string out;
@@ -327,7 +336,7 @@ void add_game(TestReport& report, const PlayedSession& game,
 }
 
 std::string write_test_report(const TestReport& report) {
-    std::string out = "Projet O'ahu test report\r\n"
+    std::string out = "Project O'ahu test report\r\n"
                       "Made on this computer at your request. Nothing was "
                       "sent: read it, then post it yourself.\r\n";
     out += "\r\nVersion: " + report.version + "\r\nMade at: " + report.made_at +

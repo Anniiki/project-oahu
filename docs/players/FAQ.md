@@ -1,12 +1,10 @@
-# Project Oʻahu | Player FAQ (0.1.3)
-
-> The project is now called **Project Oʻahu**. Version 0.1.3 still shows its former name, **Projet Oʻahu**, in the launcher, its shortcuts and Windows settings. The next version will change them by itself.
+# Project Oʻahu | Player FAQ (0.1.4)
 
 Use this FAQ with the [Player Guide](PLAYER-GUIDE.md) for the controller preview. We checked preparing, playing and removing separately with test tools, not yet with the launcher's own buttons in one run.
 
 ## 1. I only extracted ProjetOahu.exe. Why won’t it start?
 
-Extract the **whole archive** into a new folder outside your game. Keep the files together and run `ProjetOahu.exe` from there. You need your own unmodified PC copy of Test Drive Unlimited 1.66 A, 64-bit Windows and 13 GB free on a local drive (the game copy itself uses about 8 GB).
+Extract the **whole archive** into a new folder outside your game. Keep the files together and run `ProjetOahu.exe` from there. You need your own PC copy of Test Drive Unlimited, 64-bit Windows and 13 GB free on a local drive (the game copy itself uses about 8 GB). Allow 8 GB more if the launcher also has to install the game. It runs the original 1.66 A files, and can rebuild them from a disc, an ISO file or an installed game you own.
 
 The project drew the Xbox and PlayStation button icons. Their tables use texture names, dimensions and hashes read from the game. The icons contain no pixels from the game.
 
@@ -20,7 +18,7 @@ If the same message returns, save the wording and report it. Passing the version
 
 ## 3. My latest drive is missing. Which saves am I looking at?
 
-Start the original game for your usual saves. Open **Projet Oʻahu** for your preview saves. Once you have played with the preview profile, playing the original game will not update it.
+Start the original game for your usual saves. Open **Project Oʻahu** for your preview saves. Once you have played with the preview profile, playing the original game will not update it.
 
 | What you want | Where to look |
 | --- | --- |
@@ -37,9 +35,9 @@ Before preparation, make sure the save files listed in Documents are available o
 
 ## 4. Can I remove the preview and keep my progress?
 
-Close the game and launcher. Open Windows Settings, go to **Apps**, find **Projet Oʻahu** and choose **Uninstall**.
+Close the game and launcher. Open Windows Settings, go to **Apps**, find **Project Oʻahu** and choose **Uninstall**.
 
-To keep progress, leave **kept** selected. If the option shows **removed**, select it once to switch back. Then choose **Uninstall Projet Oʻahu** and note the folder shown at the end. Your preview progress stays separate from your regular saves.
+To keep progress, leave **kept** selected. If the option shows **removed**, select it once to switch back. Then choose **Uninstall Project Oʻahu** and note the folder shown at the end. Your preview progress stays separate from your regular saves.
 
 If removal stops, keep `joueur` intact and note the message. Avoid deleting the entire installation folder by hand.
 

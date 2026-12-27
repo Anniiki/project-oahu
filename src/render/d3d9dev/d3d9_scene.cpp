@@ -91,6 +91,30 @@ BlitConstants blit_constants(const RECT& source, std::uint32_t width,
 
 // The vertex program covers the viewport (the destination rectangle) with
 // one triangle; t runs from 0 to 1 across the viewport.
+// Exact box coverage. Up to 2x, an output pixel touches at most three
+// input texels on each axis. Integer edges also work for odd extents.
+const char kReduceHlsl[] = R"(
+Texture2D<float4> image : register(t0);
+cbuffer Blit : register(b0) { float4 sizes; };
+float4 psReduce(float4 position : SV_Position) : SV_Target {
+    int2 src = int2(sizes.xy), dst = int2(sizes.zw);
+    int2 lo = int2(position.xy) * src;
+    int2 hi = lo + src;
+    int2 first = int2(uint2(lo) / uint2(dst));
+    float4 sum = 0;
+    [unroll] for (int y = 0; y < 3; ++y) {
+        [unroll] for (int x = 0; x < 3; ++x) {
+            int2 at = first + int2(x, y);
+            int2 edge = at * dst;
+            int2 w = min(hi, edge + dst) - max(lo, edge);
+            if (all(w > 0))
+                sum += image.Load(int3(at, 0)) * float(w.x * w.y);
+        }
+    }
+    return sum / float(src.x * src.y);
+}
+)";
+
 const char kBlitHlsl[] = R"(
 Texture2D<float4> source : register(t0);
 SamplerState nearest : register(s0);
@@ -194,7 +218,7 @@ std::string CensusBlock::take_line(std::uint64_t block, const FrameCounters& d,
         frames == 0 ? 0U
                     : static_cast<std::uint32_t>(foreground_ * 100U / frames);
     auto line = std::format(
-        "block={} frames={} intervals={} span_us={:.0f} fg_pct={} "
+        "block={} frames={}{} intervals={} span_us={:.0f} fg_pct={} "
         "iv_p50_us={:.0f} iv_p95_us={:.0f} iv_p99_us={:.0f} iv_max_us={:.0f} "
         "draws_p50={:.0f} draws_max={:.0f} gpu_frames={} gpu_p50_us={:.0f} "
         "gpu_p95_us={:.0f} skipped={} refusals={} pipelines={} "
@@ -203,9 +227,13 @@ std::string CensusBlock::take_line(std::uint64_t block, const FrameCounters& d,
         "dev_p50_us={:.0f} dev_p95_us={:.0f} "
         "present_p50_us={:.0f} present_p99_us={:.0f} work_p50_us={:.0f} "
         "work_p99_us={:.0f}",
-        block, frames, intervals, span_us_, fg_pct, iv50, iv95, iv99, ivmax,
-        dr50, drmax, gpu_frames, gpu50, gpu95, d.skipped, d.refusals,
-        d.pipelines, d.pipeline_us, d.flushes, d.barriers, d.view_tables,
+        block, frames,
+        d.alpha_enabled ? std::format(" alpha_samples={} alpha_fallback={}",
+                                      d.alpha_samples, d.alpha_fallback)
+                        : std::string{},
+        intervals, span_us_, fg_pct, iv50, iv95, iv99, ivmax, dr50, drmax,
+        gpu_frames, gpu50, gpu95, d.skipped, d.refusals, d.pipelines,
+        d.pipeline_us, d.flushes, d.barriers, d.view_tables,
         d.upload_bytes / 1024, d.readbacks, d.stretch_draws, d.hazards,
         mapped_kib, video_mib, percentile(dev_, 0.5), percentile(dev_, 0.95),
         percentile(present_, 0.5), percentile(present_, 0.99),

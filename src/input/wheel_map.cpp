@@ -165,9 +165,16 @@ bool has_gate(const WheelSetup& setup) noexcept {
 
 std::string write_setup(const WheelSetup& setup) {
     std::string out = "tdur-wheel 1\n";
-    for (const auto& device : setup.devices)
+    for (const auto& device : setup.devices) {
+        if (device.bus != DeviceKey::Bus::direct) {
+            out += std::format(
+                "xinput {} {}\n", device.rank,
+                device.bus == DeviceKey::Bus::xbox_wheel ? "wheel" : "manual");
+            continue;
+        }
         out += std::format("device {:04x} {:04x} {}\n", device.vendor,
                            device.product, device.rank);
+    }
     out += std::format("force {}\n", setup.force_percent);
     for (std::size_t i = 0; i < kControls; ++i) {
         const auto& source = setup.sources[i];
@@ -216,6 +223,21 @@ std::expected<WheelSetup, std::string> read_setup(std::string_view text) {
             if (word.size() != 2 || word[0] != "tdur-wheel" || word[1] != "1")
                 return refuse();
             head = true;
+        } else if (word[0] == "xinput") {
+            unsigned slot = 0;
+            if (word.size() != 3 || setup.devices.size() == kMaxDevices ||
+                !number(word[1], 0u, 3u, slot) ||
+                (word[2] != "wheel" && word[2] != "manual") ||
+                std::any_of(setup.devices.begin(), setup.devices.end(),
+                            [slot](const DeviceKey& k) {
+                                return k.bus != DeviceKey::Bus::direct &&
+                                       k.rank == slot;
+                            }))
+                return refuse();
+            setup.devices.push_back({0, 0, static_cast<std::uint8_t>(slot),
+                                     word[2] == "wheel"
+                                         ? DeviceKey::Bus::xbox_wheel
+                                         : DeviceKey::Bus::xbox_manual});
         } else if (word[0] == "device") {
             DeviceKey key;
             unsigned rank = 0;

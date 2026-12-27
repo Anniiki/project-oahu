@@ -19,6 +19,9 @@ class Assistant {
     // `force_percent` is kept from the former setup.
     Assistant(std::vector<DeviceKey> devices, std::uint8_t force_percent);
 
+    // Only on explicit acceptance at the first step, with the wheel centred.
+    bool suggest(std::size_t device, const DeviceState& rest) noexcept;
+
     // `states`: one entry per device given above, in that order.
     void observe(States states, std::uint64_t now_ms) noexcept;
     // Leaves a control out. Refused for what driving needs. Without a first

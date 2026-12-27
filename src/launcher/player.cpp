@@ -3,6 +3,7 @@
 
 #include "tdur/launcher/json.hpp"
 #include "tdur/launcher/platform.hpp"
+#include "tdur/launcher/system_preferences.hpp"
 
 #include <windows.h>
 
@@ -118,6 +119,9 @@ std::optional<PlayerReport> read_player_report(std::string_view text,
         report.message = utf8_prefix(*message, 512);
     const auto* details = json::find(root, "details");
     if (details != nullptr && details->kind == json::Value::Kind::object) {
+        if (const auto renderer = text_member(*details, "renderer");
+            renderer && renderer->size() <= 48 && plain_word(*renderer))
+            report.renderer = *renderer;
         if (const auto* list = json::find(*details, "capabilities")) {
             if (list->kind != json::Value::Kind::array ||
                 list->items.size() > 32) {
@@ -376,10 +380,16 @@ std::optional<fs::path> write_play_options(const fs::path& root, Target target,
                                            void* progress_owner) {
     auto resolved = resolve_for(target, values, capabilities);
     // Fall back for this launch only. Keep the saved preference for retry.
+    bool cache_failed = false;
     std::erase_if(resolved, [&](const auto& option) {
-        return option.id == "display.direct" &&
-               !prepare_direct_renderer(
-                   root / L"jeu" / L"TestDriveUnlimited.exe", progress_owner);
+        if (option.id != "display.direct" ||
+            prepare_direct_renderer(
+                root / L"jeu" / L"TestDriveUnlimited.exe", progress_owner,
+                choose_language(values.value(*find_option("launcher.language")),
+                                preferred_languages())))
+            return false;
+        cache_failed = capabilities.has("direct-auto");
+        return !cache_failed;
     });
     // The options changed since the last launch, only for a player that
     // reads them: an earlier one refuses any member it does not know.
@@ -396,6 +406,8 @@ std::optional<fs::path> write_play_options(const fs::path& root, Target target,
     } else {
         text = write_target_options(target, resolved);
     }
+    if (cache_failed)
+        text.insert(text.find('{') + 1, "\"direct_cache_failed\":true,");
     const fs::path file =
         root / L"etat" /
         widen(std::format("options-{}.json", target_id(target)));

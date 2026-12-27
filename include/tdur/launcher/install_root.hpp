@@ -45,6 +45,8 @@ enum class RootRefusal {
     inside_documents,
     contains_documents,
     not_enough_space,
+    occupied,
+    system_folder,
 };
 std::string_view describe(RootRefusal refusal);
 
@@ -52,6 +54,12 @@ RootRefusal check_install_root(const RootCandidate& candidate,
                                const std::filesystem::path& game,
                                const std::filesystem::path& documents,
                                std::uint64_t required_bytes);
+
+RootCandidate root_facts(const std::filesystem::path& path);
+RootRefusal check_new_root(const RootCandidate& candidate,
+                           const std::filesystem::path& game,
+                           const std::filesystem::path& documents,
+                           std::uint64_t required_bytes);
 
 struct RootChoice {
     std::optional<std::filesystem::path> root;

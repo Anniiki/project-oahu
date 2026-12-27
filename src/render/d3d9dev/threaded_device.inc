@@ -14,6 +14,16 @@ class ThreadedDevice final : public IDirect3DDevice9 {
   public:
     explicit ThreadedDevice(Device& device) : device_(device) {
         QueryPerformanceFrequency(&frequency_);
+        wchar_t value[2]{};
+        if (GetEnvironmentVariableW(L"TDUR_D3D12_PRODUCER_CENSUS", value, 2) ==
+                1 &&
+            value[0] == L'1')
+            survey_.reset(new (std::nothrow) ProducerCensus{});
+        grouped_ = GetEnvironmentVariableW(L"TDUR_D3D12_GROUP_CONSTANTS", value,
+                                           2) == 1 &&
+                   value[0] == L'1';
+        if (grouped_)
+            device_.log("d3d12-direct-constant-packets", "on");
     }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
@@ -73,6 +83,7 @@ class ThreadedDevice final : public IDirect3DDevice9 {
 
     HRESULT STDMETHODCALLTYPE Reset(D3DPRESENT_PARAMETERS* p) override {
         seen_ = {};
+        invalidate_survey();
         (void)rest();
         relay_shown();
         // A Reset that succeeds has no state block left open when the host
@@ -92,6 +103,12 @@ class ThreadedDevice final : public IDirect3DDevice9 {
         // Nothing is shown while the device is lost: neither the overlay nor
         // the frame cap has work.
         if (device_.usable() && options.overlay != nullptr) {
+            if (options.render_scale != 100) {
+                queue([](Device& d, const std::byte*) {
+                    Device::Guard guard(&d, false);
+                    d.finish_scale();
+                });
+            }
             // The entry before the previous one: always known here, and
             // each one is told once.
             const std::uint32_t since = frames_queued_ - first_frame_;
@@ -119,12 +136,16 @@ class ThreadedDevice final : public IDirect3DDevice9 {
         QueryPerformanceCounter(&end);
         ahead_ticks_ += end.QuadPart - start.QuadPart;
         relay_shown();
+        if (survey_)
+            survey_->boundary();
         if (++frames_counted_ == 256) {
             try {
                 census();
             } catch (const std::exception&) {
                 frames_counted_ = 0; // no memory for a journal line
             }
+            if (survey_)
+                survey_->clear_counts();
         }
         return device_.usable() ? D3D_OK : D3DERR_DEVICELOST;
     }
@@ -409,12 +430,16 @@ class ThreadedDevice final : public IDirect3DDevice9 {
         return rest().CreateStateBlock(type, out);
     }
     HRESULT STDMETHODCALLTYPE BeginStateBlock() override {
+        if (survey_)
+            survey_->boundary();
         const HRESULT result = rest().BeginStateBlock();
         recording_ = recording_ || result == D3D_OK;
         return result;
     }
     HRESULT STDMETHODCALLTYPE
     EndStateBlock(IDirect3DStateBlock9** out) override {
+        if (survey_)
+            survey_->boundary();
         const HRESULT result = rest().EndStateBlock(out);
         recording_ = recording_ && result != D3D_OK;
         return result;
@@ -470,6 +495,8 @@ class ThreadedDevice final : public IDirect3DDevice9 {
     HRESULT STDMETHODCALLTYPE SetSamplerState(DWORD sampler,
                                               D3DSAMPLERSTATETYPE type,
                                               DWORD value) override {
+        if (survey_)
+            survey_->sample(sampler, type, value, recording_);
         if (sampler < seen_.samplers.size()) {
             note(at(seen_.samplers[sampler], type), value);
         }
@@ -518,6 +545,8 @@ class ThreadedDevice final : public IDirect3DDevice9 {
 
     HRESULT STDMETHODCALLTYPE DrawPrimitive(D3DPRIMITIVETYPE type, UINT start,
                                             UINT primitives) override {
+        if (survey_)
+            survey_->draw();
         return queue([=](Device& d, const std::byte*) {
             (void)d.DrawPrimitive(type, start, primitives);
         });
@@ -527,6 +556,8 @@ class ThreadedDevice final : public IDirect3DDevice9 {
                                                    UINT min_index,
                                                    UINT vertices, UINT start,
                                                    UINT primitives) override {
+        if (survey_)
+            survey_->draw();
         return queue([=](Device& d, const std::byte*) {
             (void)d.DrawIndexedPrimitive(type, base_vertex, min_index, vertices,
                                          start, primitives);
@@ -535,6 +566,8 @@ class ThreadedDevice final : public IDirect3DDevice9 {
     HRESULT STDMETHODCALLTYPE DrawPrimitiveUP(D3DPRIMITIVETYPE type,
                                               UINT primitives, const void* data,
                                               UINT stride) override {
+        if (survey_)
+            survey_->draw(true);
         seen_.streams[0] = {}; // D3D9: unbound by the draw
         seen_.indices = {};
         const auto shape = draw_shape(type, primitives);
@@ -553,6 +586,8 @@ class ThreadedDevice final : public IDirect3DDevice9 {
         D3DPRIMITIVETYPE type, UINT min_index, UINT vertices, UINT primitives,
         const void* indices, D3DFORMAT index_format, const void* data,
         UINT stride) override {
+        if (survey_)
+            survey_->draw(true);
         seen_.streams[0] = {}; // D3D9: unbound by the draw
         seen_.indices = {};
         const auto shape = draw_shape(type, primitives);
@@ -587,6 +622,8 @@ class ThreadedDevice final : public IDirect3DDevice9 {
     HRESULT STDMETHODCALLTYPE ProcessVertices(
         UINT source, UINT dest, UINT count, IDirect3DVertexBuffer9* buffer,
         IDirect3DVertexDeclaration9* declaration, DWORD flags) override {
+        if (survey_)
+            survey_->draw();
         return rest().ProcessVertices(source, dest, count, buffer, declaration,
                                       flags);
     }
@@ -637,6 +674,11 @@ class ThreadedDevice final : public IDirect3DDevice9 {
     HRESULT STDMETHODCALLTYPE SetVertexShaderConstantF(UINT start,
                                                        const float* data,
                                                        UINT count) override {
+        if (survey_ && (recording_ || !survey_->vs.observe(start, data, count)))
+            ++survey_->skipped;
+        if (grouped_ && !recording_ && data && count && count <= kRows &&
+            start < 256 && count <= 256 - start)
+            return group_floats(start, data, count);
         return constants<&Device::SetVertexShaderConstantF>(start, data, count,
                                                             4);
     }
@@ -668,6 +710,8 @@ class ThreadedDevice final : public IDirect3DDevice9 {
                                               IDirect3DVertexBuffer9* buffer,
                                               UINT offset,
                                               UINT stride) override {
+        if (survey_)
+            survey_->source(stream, buffer, offset, stride, recording_);
         if (auto* const kept = at(seen_.streams, stream); kept && !recording_) {
             // Without a buffer, what the device keeps is its own affair.
             *kept = {{buffer, offset, stride}, buffer != nullptr};
@@ -742,6 +786,11 @@ class ThreadedDevice final : public IDirect3DDevice9 {
     HRESULT STDMETHODCALLTYPE SetPixelShaderConstantF(UINT start,
                                                       const float* data,
                                                       UINT count) override {
+        if (survey_ && (recording_ || !survey_->ps.observe(start, data, count)))
+            ++survey_->skipped;
+        if (grouped_ && !recording_ && data && count && count <= kRows &&
+            start < 224 && count <= 224 - start)
+            return group_floats(256 + start, data, count);
         return constants<&Device::SetPixelShaderConstantF>(start, data, count,
                                                            4);
     }
@@ -772,11 +821,15 @@ class ThreadedDevice final : public IDirect3DDevice9 {
     HRESULT STDMETHODCALLTYPE
     DrawRectPatch(UINT handle, const float* segments,
                   const D3DRECTPATCH_INFO* info) override {
+        if (survey_)
+            survey_->draw();
         return rest().DrawRectPatch(handle, segments, info);
     }
     HRESULT STDMETHODCALLTYPE
     DrawTriPatch(UINT handle, const float* segments,
                  const D3DTRIPATCH_INFO* info) override {
+        if (survey_)
+            survey_->draw();
         return rest().DrawTriPatch(handle, segments, info);
     }
     HRESULT STDMETHODCALLTYPE DeletePatch(UINT handle) override {
@@ -789,6 +842,10 @@ class ThreadedDevice final : public IDirect3DDevice9 {
 
     [[nodiscard]] FrontState& seen() { return seen_; }
     [[nodiscard]] bool recording() const { return recording_; }
+    void invalidate_survey() {
+        if (survey_)
+            survey_->invalidate();
+    }
 
   private:
     // What the device asks of a target: nothing of it changes in the life of
@@ -881,6 +938,67 @@ class ThreadedDevice final : public IDirect3DDevice9 {
     [[nodiscard]] bool fits(std::uint64_t bytes) const {
         return bytes + 256 <= device_.queue_->largest();
     }
+    // One command with up to eight writes in the original order. A nonzero
+    // count terminates at the next zero slot or the end of the directory.
+    // The consumer owns the shadow and compares all bits there.
+    // Low 9 bits: 0..255 vertex, 256..479 pixel. High 7: 1..127 rows.
+    struct Directory {
+        std::uint16_t entries[8];
+    };
+    static_assert(sizeof(Directory) == CallQueue::kAlign);
+
+    static constexpr UINT kRows = 16;
+    __declspec(noinline) void start_group() {
+        auto& queue = *device_.queue_;
+        directory_ = queue.push(
+            [](void* context, std::byte* payload) {
+                Device& d = *static_cast<Device*>(context);
+                Directory ranges;
+                std::memcpy(&ranges, payload, sizeof(ranges));
+                payload += sizeof(ranges);
+                for (const auto r : ranges.entries) {
+                    if (!r)
+                        break;
+                    const auto rows = static_cast<UINT>(r) >> 9;
+                    auto& shadow =
+                        (r & 256U) == 0 ? d.vs_constants_ : d.ps_constants_;
+                    (void)shadow.set(r & 255U,
+                                     reinterpret_cast<const float*>(payload),
+                                     rows);
+                    payload += std::size_t{rows} * 16;
+                }
+            },
+            sizeof(Directory) + 16 * kRows);
+        std::memset(directory_, 0, sizeof(Directory));
+        serial_ = queue.calls();
+        used_ = 0;
+        rows_ = 0;
+    }
+    __forceinline HRESULT group_floats(UINT base, const float* data,
+                                       UINT count) {
+        const auto bytes = std::size_t{count} * 16;
+        if (rows_ + count > kRows || used_ == 8 ||
+            !device_.queue_->private_tail(serial_))
+            start_group();
+        auto* dest = directory_ + sizeof(Directory) + rows_ * 16;
+        rows_ += count;
+        const auto r = static_cast<std::uint16_t>(base | (count << 9));
+        std::memcpy(directory_ + used_++ * sizeof(r), &r, sizeof(r));
+        if (count == 1)
+            std::memcpy(dest, data, 16);
+        else if (count == 4)
+            std::memcpy(dest, data, 64);
+        else
+            std::memcpy(dest, data, bytes);
+        return D3D_OK;
+    }
+
+    bool grouped_{};
+    std::uint64_t serial_{};
+    UINT rows_{};
+    std::byte* directory_{};
+    unsigned used_ = 8;
+
     template <auto Method, class T>
     HRESULT constants(UINT start, const T* data, UINT count, UINT width) {
         const std::uint64_t bytes = std::uint64_t{count} * width * sizeof(T);
@@ -926,6 +1044,8 @@ class ThreadedDevice final : public IDirect3DDevice9 {
             frames_counted_, queue.calls() - calls_,
             (queue.bytes() - bytes_) >> 10, queue.full() - full_,
             us(ahead_ticks_), settles, us(device_.settle_ticks_));
+        if (survey_)
+            line += survey_->report(frames_counted_);
         if (queue.thrown() != 0) {
             line += std::format(" thrown={}", queue.thrown());
         }
@@ -954,6 +1074,7 @@ class ThreadedDevice final : public IDirect3DDevice9 {
     }
 
     Device& device_;
+    std::unique_ptr<ProducerCensus> survey_;
     LARGE_INTEGER frequency_{};
     BOOL cursor_shown_ = FALSE;
     bool recording_ = false;
@@ -977,7 +1098,9 @@ bool front_recording(Device& device) {
     return static_cast<ThreadedDevice*>(device.shown())->recording();
 }
 void front_applied(Device& device, const FrontState* seen) {
-    auto& now = static_cast<ThreadedDevice*>(device.shown())->seen();
+    auto& front = *static_cast<ThreadedDevice*>(device.shown());
+    front.invalidate_survey();
+    auto& now = front.seen();
     // The targets are no part of a state block.
     const auto targets = now.targets;
     const auto depth = now.depth;
@@ -1000,10 +1123,28 @@ bool Device::start_rendering_thread() {
     }
     try {
         front_.reset(new ThreadedDevice(*this));
-        queue_ = std::make_unique<CallQueue>(kQueueBytes, this);
+        queue_ = std::make_unique<CallQueue>(kQueueBytes, this,
+                                             options_.measure_producer);
     } catch (...) {
         front_.reset();
         return false; // one thread, as without the option
     }
+    wchar_t value[2]{};
+    const bool wanted =
+        options_.record_draws ||
+        (!options_.warp && !options_.route_profile &&
+         GetEnvironmentVariableW(L"TDUR_D3D12_RECORD_DRAWS", value, 2) == 1 &&
+         value[0] == L'1');
+    const DWORD cpus = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (use_draw_recorder(wanted, cpus)) {
+        try {
+            recorder_ = std::make_unique<CallQueue>(1U << 20, nullptr,
+                                                    options_.route_profile);
+        } catch (...) {
+            // The rendering thread still works on its own.
+        }
+    }
+    if (wanted)
+        log("d3d12-direct-draw-recorder", recorder_ ? "on" : "off");
     return true;
 }

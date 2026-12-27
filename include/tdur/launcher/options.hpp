@@ -8,6 +8,7 @@
 // not work yet on a target is shown greyed with its reason, never as active.
 
 #include <cstdint>
+#include <format>
 #include <map>
 #include <optional>
 #include <span>
@@ -24,14 +25,43 @@ std::string_view target_id(Target target);
 
 enum class Section { graphics, gameplay, controls, preferences };
 
-enum class Language { french, english };
+enum class Language {
+    french,
+    english,
+    german,
+    portuguese,
+    spanish,
+    italian,
+    russian
+};
+inline constexpr Language kLanguages[] = {
+    Language::french,     Language::english, Language::german,
+    Language::portuguese, Language::spanish, Language::italian,
+    Language::russian};
+std::string_view language_code(Language language);
+Language choose_language(std::string_view preference,
+                         const std::vector<std::string>& preferred);
+struct Translation {
+    std::string_view words[sizeof(kLanguages) / sizeof(Language)];
+};
+std::span<const Translation> translations();
+std::string_view translated(Language language, std::string_view key);
 
-// Text in both languages of the launcher.
+template <class... Args>
+std::string local_format(Language language, std::string_view key,
+                         const Args&... args) {
+    return std::vformat(translated(language, key),
+                        std::make_format_args(args...));
+}
+
+// Existing pairs also carry external text (paths, reports and player data).
 struct Text {
     std::string_view fr;
     std::string_view en;
     std::string_view in(Language language) const {
-        return language == Language::french ? fr : en;
+        if (language == Language::french)
+            return fr;
+        return translated(language, en);
     }
 };
 
@@ -145,6 +175,9 @@ class OptionValues {
     // the player never chose one.
     std::optional<std::string_view> stored(const OptionSpec& option) const;
     bool set(std::string_view id, std::string_view value);
+    // The file the page of settings in the game leaves:
+    // "id=value" lines. How many were taken; the others are ignored.
+    std::size_t take_game_choices(std::string_view text);
     std::size_t unknown_count() const { return unknown_.size(); }
     std::size_t ignored_count() const { return ignored_; }
 
@@ -168,6 +201,7 @@ std::string effective_value(const OptionSpec& option,
 struct ResolvedOption {
     std::string_view id;
     std::string value;
+    bool profile_language = false; // explicit, supported choice only
 };
 std::vector<ResolvedOption> resolve_for(Target target,
                                         const OptionValues& values,

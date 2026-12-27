@@ -6,6 +6,7 @@
 // can be rendered to a PNG file without any window, for reviews.
 
 #include "tdur/input/wheel_devices.hpp"
+#include "tdur/launcher/disc_install.hpp"
 #include "tdur/launcher/options.hpp"
 #include "tdur/launcher/play_history.hpp"
 #include "tdur/launcher/ui_model.hpp"
@@ -48,6 +49,8 @@ struct WindowContext {
 // folder the launcher runs from: the window writes the health file, when
 // given, once it has run for three seconds.
 int run_window(WindowContext context);
+std::optional<disc::Request> first_install_page(const disc::Path& proposal,
+                                                const disc::Path& documents);
 
 // Messages shown when no window can open, in the language of Windows.
 Language system_language();
@@ -75,6 +78,8 @@ struct PreviewRequest {
     OwnedText last_session;
     // The gameplay page: why the folder just chosen is refused.
     OwnedText folder_refused;
+    bool disc_setup = false;
+    bool disc_refusal = false;
     std::filesystem::path game_folder;
     // The home page: the games played, seen at now_ms (0: now, UTC).
     PlayHistory history;

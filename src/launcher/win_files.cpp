@@ -68,11 +68,19 @@ HANDLE open_regular_file(const fs::path& file, std::string& error) {
         error = describe_error("cannot open", file, GetLastError());
         return INVALID_HANDLE_VALUE;
     }
+    // The disc file systems (UDF, CDFS) refuse FileAttributeTagInfo with
+    // ERROR_INVALID_PARAMETER; the older call gives the same attributes.
     FILE_ATTRIBUTE_TAG_INFO tag{};
-    if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag,
-                                      sizeof(tag)) ||
-        (tag.FileAttributes &
-         (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    bool known = GetFileInformationByHandleEx(handle, FileAttributeTagInfo,
+                                              &tag, sizeof(tag)) != 0;
+    if (!known && GetLastError() == ERROR_INVALID_PARAMETER &&
+        GetFileInformationByHandle(handle, &info)) {
+        tag.FileAttributes = info.dwFileAttributes;
+        known = true;
+    }
+    if (!known || (tag.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT |
+                                         FILE_ATTRIBUTE_DIRECTORY)) != 0) {
         CloseHandle(handle);
         error = "not a regular file: " + narrow(file.wstring());
         return INVALID_HANDLE_VALUE;

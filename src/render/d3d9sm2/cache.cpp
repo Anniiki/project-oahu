@@ -31,9 +31,13 @@
 
 #include <bcrypt.h>
 
+#include "tdur/render/d3d12core/pso_key.hpp"
 #include "tdur/render/d3d9sm2/program_index.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -47,6 +51,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -56,6 +61,40 @@ namespace fs = std::filesystem;
 
 constexpr std::uint32_t kProtectedBegin = 0x00401000U;
 constexpr std::uint32_t kProtectedEnd = 0x006dd000U; // exclusive
+
+using Clock = std::chrono::steady_clock;
+uint64_t elapsed_us(Clock::time_point start) {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() -
+                                                              start)
+            .count());
+}
+
+unsigned player_workers() {
+    DWORD bytes = 0;
+    GetLogicalProcessorInformation(nullptr, &bytes);
+    using Info = SYSTEM_LOGICAL_PROCESSOR_INFORMATION;
+    if (!bytes || bytes % sizeof(Info))
+        return 1;
+    std::vector<Info> info(bytes / sizeof(Info));
+    if (!GetLogicalProcessorInformation(info.data(), &bytes))
+        return 1;
+    DWORD_PTR process{}, system{};
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &process, &system))
+        return 1;
+    unsigned total = 0, first = 0, second = 0;
+    for (size_t i = 0; i < bytes / sizeof(Info); ++i) {
+        if (info[i].Relationship != RelationProcessorCore)
+            continue;
+        auto width = static_cast<unsigned>(
+            std::popcount(info[i].ProcessorMask & process));
+        total += width;
+        if (width > first)
+            std::swap(first, width);
+        second = std::max(second, width);
+    }
+    return sm2::cache_workers(total, first + second);
+}
 
 struct Section {
     std::string name;
@@ -89,6 +128,45 @@ struct Unique {
     std::string variant_error;
     std::string write_error; // first cache file that could not be written
 };
+
+using Programs = std::map<std::string, Unique>;
+using Group = std::vector<Programs::value_type*>;
+
+// Only the two generated comment lines can differ. Keep them in the stored
+// HLSL and in the actual compiler input. FXC uses "local" without debug info.
+std::string_view compiler_body(std::string_view text) {
+    auto body = text;
+    for (auto prefix : {"// Local translation of program ", "// D3D9 "}) {
+        const auto end = body.find('\n');
+        if (!body.starts_with(prefix) || end == std::string_view::npos)
+            return text;
+        body.remove_prefix(end + 1);
+    }
+    return body;
+}
+
+std::vector<Group> group_programs(Programs& programs, bool fxc) {
+    using Key = std::tuple<std::string_view, uint32_t, std::array<uint8_t, 16>,
+                           std::string_view>;
+    std::map<Key, size_t> groups;
+    std::vector<Group> work;
+    for (auto& entry : programs) {
+        const auto& t = entry.second.translation;
+        if (!t)
+            continue;
+        if (fxc) {
+            const Key key{t->target, t->sampler_mask, t->sampler_types,
+                          compiler_body(t->hlsl)};
+            const auto [it, fresh] = groups.try_emplace(key, work.size());
+            if (!fresh) {
+                work[it->second].push_back(&entry);
+                continue;
+            }
+        }
+        work.push_back({&entry});
+    }
+    return work;
+}
 
 std::uint32_t u32(const std::vector<char>& b, std::size_t at) {
     std::uint32_t v = 0;
@@ -208,6 +286,42 @@ bool plain(const fs::path& path) {
     return attr != INVALID_FILE_ATTRIBUTES &&
            !(attr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY));
 }
+// This is the same bounded list the device warms on startup. It supplies
+// scheduling hints only, never payloads, paths or an inclusion filter.
+size_t prioritize(std::vector<Group>& work, const fs::path& cache) {
+    namespace core = tdur::render::d3d12core;
+    const auto file = cache / "pso-direct-win32.bin.keys";
+    if (!plain(file))
+        return 0;
+    std::error_code ec;
+    const auto size = fs::file_size(file, ec);
+    if (ec || size == 0 || size > (1U << 20))
+        return 0;
+    std::vector<std::byte> bytes(static_cast<size_t>(size));
+    std::ifstream input(file, std::ios::binary);
+    if (!input.read(reinterpret_cast<char*>(bytes.data()),
+                    static_cast<std::streamsize>(size)))
+        return 0;
+    const auto keys = core::decode_key_list(bytes);
+    if (!keys)
+        return 0;
+    std::set<std::string> warm;
+    for (const auto& encoded : *keys) {
+        const auto key = core::decode_pso_key(encoded);
+        if (key && key->translator_version == sm2::kTranslatorVersion) {
+            warm.insert(core::sha256_hex(key->vertex.sha256));
+            warm.insert(core::sha256_hex(key->pixel.sha256));
+        }
+    }
+    const auto first_cold = std::stable_partition(
+        work.begin(), work.end(), [&](const Group& group) {
+            return std::ranges::any_of(group, [&](const auto* entry) {
+                return warm.contains(entry->first);
+            });
+        });
+    return static_cast<size_t>(first_cold - work.begin());
+}
+
 // Only a shortcut for an unchanged local installation. ChangeTime catches
 // a same-size rewrite even if LastWriteTime was restored. The cache reader
 // still checks the index, bounds and container of each requested variant.
@@ -287,7 +401,10 @@ struct PackedStore {
     fs::path file, journal, payload;
     std::map<std::string, Range> available, selected;
     std::ifstream original;
-    std::fstream work;
+    std::ifstream partial;
+    std::ofstream work;
+    uint64_t tail{};
+    std::string pending;
     std::ofstream log;
     std::mutex guard;
     uint64_t base{};
@@ -313,10 +430,12 @@ struct PackedStore {
             if (!create)
                 return false;
         }
-        work.open(payload, std::ios::binary | std::ios::in | std::ios::out);
-        if (!work)
+        work.open(payload, std::ios::binary | std::ios::app);
+        partial.open(payload, std::ios::binary);
+        if (!work || !partial)
             return false;
-        auto length = fs::file_size(payload);
+        const auto length = fs::file_size(payload);
+        tail = length;
         if (fs::exists(journal)) {
             if (fs::file_size(journal) > 64 * 1024 * 1024)
                 return false;
@@ -342,9 +461,7 @@ struct PackedStore {
         return bool(log);
     }
     bool read(Range r, std::vector<std::byte>& data) {
-        std::istream& source = r.offset < base
-                                   ? static_cast<std::istream&>(original)
-                                   : static_cast<std::istream&>(work);
+        auto& source = r.offset < base ? original : partial;
         source.clear();
         source.seekg(static_cast<std::streamoff>(
             r.offset < base ? r.offset : r.offset - base));
@@ -372,21 +489,32 @@ struct PackedStore {
             return false;
         std::lock_guard lock(guard);
         changed = true;
-        work.clear();
-        work.seekp(0, std::ios::end);
-        auto pos = work.tellp();
-        if (pos < 0 || !work.write(static_cast<const char*>(bytes),
-                                   static_cast<std::streamsize>(size))
-                            .flush())
+        if (!work.write(static_cast<const char*>(bytes),
+                        static_cast<std::streamsize>(size)))
             return false;
         auto& r = selected[key];
-        r.offset = base + static_cast<uint64_t>(pos);
+        r.offset = base + tail;
         r.size = static_cast<uint32_t>(size);
         std::copy(hash.begin(), hash.end(), r.hash.begin());
-        log << key << ' ' << hash << ' ' << pos << ' ' << size << '\n';
-        return bool(log.flush());
+        pending += std::format("{} {} {} {}\n", key, hash, tail, size);
+        tail += size;
+        return pending.size() < 64 * 1024 || checkpoint();
     }
+
+    // Payload before offsets. Only old ranges are read during compilation.
+    // On abrupt exit unlisted bytes are ignored. A normal stop drains both.
+    bool checkpoint() {
+        if (!work.is_open())
+            return pending.empty();
+        if (!work.flush() || !(log << pending).flush())
+            return false;
+        pending.clear();
+        return true;
+    }
+
     bool finish(const std::stop_token& stop) {
+        if (!checkpoint())
+            return false;
         if (selected.empty() || selected.size() > Index::max_entries)
             return false;
         if (changed || selected.size() != available.size()) {
@@ -418,11 +546,13 @@ struct PackedStore {
             }
             dest.close();
             original.close();
-            if (!dest || !MoveFileExW(temp.c_str(), file.c_str(),
-                                      MOVEFILE_REPLACE_EXISTING |
-                                          MOVEFILE_WRITE_THROUGH))
+            constexpr DWORD flags =
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+            if (!dest || stop.stop_requested() ||
+                !MoveFileExW(temp.c_str(), file.c_str(), flags))
                 return false;
         }
+        partial.close();
         work.close();
         log.close();
         fs::remove(journal);
@@ -437,6 +567,7 @@ struct Store {
     std::ofstream log;
     std::mutex mutex;
     std::atomic<size_t> reused{}, generated{};
+    std::atomic<uint64_t> save_us{};
 
     bool open(const fs::path& path) {
         if (fs::exists(path)) {
@@ -480,6 +611,12 @@ struct Store {
         return true;
     }
     bool save(const std::string& file, const void* bytes, size_t size) {
+        const auto start = Clock::now();
+        const bool ok = persist(file, bytes, size);
+        save_us += elapsed_us(start);
+        return ok;
+    }
+    bool persist(const std::string& file, const void* bytes, size_t size) {
         auto sha = sha256_hex(bytes, size);
         if (pack) {
             if (!sha || !pack->save(file, bytes, size, *sha))
@@ -503,6 +640,7 @@ fs::path player_cache_root() {
     return base.empty() ? fs::path{} : base / L"ProjetOahu" / L"programs";
 }
 CacheResult prepare_cache(const CacheJob& job) try {
+    const auto start = Clock::now();
     auto& game = job.game;
     auto& cache = job.cache;
     auto dxc_dir = job.dxc_dir;
@@ -517,7 +655,6 @@ CacheResult prepare_cache(const CacheJob& job) try {
         dxc_dir = fs::path(sys);
     }
     bool compile = job.compile, shadows = job.shadows;
-    auto jobs = std::clamp(job.jobs, 1u, 16u);
     CacheResult state;
     auto fail = [&](CacheError reason, std::string message) {
         state.error = reason;
@@ -690,7 +827,7 @@ CacheResult prepare_cache(const CacheJob& job) try {
         }
     }
 
-    std::map<std::string, Unique> unique;
+    Programs unique;
     for (auto& f : found) {
         auto& u = unique[f.sha];
         if (u.occurrences++ == 0) {
@@ -770,10 +907,18 @@ CacheResult prepare_cache(const CacheJob& job) try {
     const auto marker = out_dir / "drive-v1.ready";
     // Never unpublish the previous archive. A rebuild uses a separate
     // journal and replaces the index atomically only once complete.
+    auto& timing = state.timing;
+    timing.scan_us = elapsed_us(start);
+    timing.sources = found.size();
+    const auto translation_start = Clock::now();
     state.total = unique.size();
     if (job.progress)
         job.progress(0, state.total);
-    auto cancelled = [&] { return fail(CacheError::cancelled, "cancelled"); };
+    auto cancelled = [&] {
+        if (store.pack && !store.pack->checkpoint())
+            return fail(CacheError::write, "cannot save resume journal");
+        return fail(CacheError::cancelled, "cancelled");
+    };
     for (auto& [sha, u] : unique) {
         if (job.stop.stop_requested())
             return cancelled();
@@ -819,6 +964,8 @@ CacheResult prepare_cache(const CacheJob& job) try {
         u.translation = std::move(*t);
     }
 
+    timing.translate_us = elapsed_us(translation_start);
+    const auto build_start = Clock::now();
     // Compile.
     std::optional<sm2::DxcCompiler> dxc;
     std::optional<sm2::FxcCompiler> fxc;
@@ -842,12 +989,18 @@ CacheResult prepare_cache(const CacheJob& job) try {
             }
             dxc = std::move(*loaded);
         }
+        std::atomic<uint64_t> compiler_us{};
+        std::atomic<size_t> calls{};
         auto build_shader =
             [&](std::string_view hlsl, std::string_view target,
                 std::span<const std::pair<std::string, std::string>> defines =
                     {}) {
-                return fxc ? fxc->compile(hlsl, target, defines)
-                           : dxc->compile(hlsl, target, defines);
+                const auto before = Clock::now();
+                auto result = fxc ? fxc->compile(hlsl, target, defines)
+                                  : dxc->compile(hlsl, target, defines);
+                compiler_us += elapsed_us(before);
+                ++calls;
+                return result;
             };
         if (shadows && !store.valid("sprite1.gs.dxil")) {
             auto sprite = build_shader(sm2::kPointSprite, "gs_6_0");
@@ -857,19 +1010,10 @@ CacheResult prepare_cache(const CacheJob& job) try {
                 return fail(CacheError::compiler, "point sprite cache failure");
             }
         }
-        std::vector<Unique*> work;
-        for (auto& [sha, u] : unique) {
-            if (u.translation) {
-                work.push_back(&u);
-            }
-        }
+        auto work = group_programs(unique, job.fxc);
+        if (job.fxc)
+            timing.prioritized = prioritize(work, cache);
         std::atomic<std::size_t> next = 0;
-        std::vector<std::string> keys;
-        for (auto& [sha, u] : unique) {
-            if (u.translation) {
-                keys.push_back(sha);
-            }
-        }
         std::mutex io;
         auto worker = [&] {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -878,7 +1022,8 @@ CacheResult prepare_cache(const CacheJob& job) try {
                 if (i >= work.size()) {
                     return;
                 }
-                auto& u = *work[i];
+                const auto& group = work[i];
+                auto& u = group.front()->second;
 
                 if (job.stop.stop_requested())
                     return;
@@ -888,20 +1033,29 @@ CacheResult prepare_cache(const CacheJob& job) try {
                                  std::initializer_list<Flag> flags) {
                     if (job.stop.stop_requested())
                         return false;
-                    auto name = keys[i] + suffix;
-                    if (store.valid(name))
-                        return true;
-                    auto result = build_shader(u.translation->hlsl,
-                                               u.translation->target, flags);
-                    if (!result || !sm2::dxil_container_signed(*result)) {
-                        u.compile_error = name + (result ? " invalid container"
-                                                         : result.error());
-                        u.variant_error = u.compile_error;
-                        return false;
-                    }
-                    if (!store.save(name, result->data(), result->size())) {
-                        u.write_error = name;
-                        return false;
+                    std::vector<std::byte> bytes;
+                    for (auto* entry : group) {
+                        auto name = entry->first + suffix;
+                        if (store.valid(name))
+                            continue;
+                        if (bytes.empty()) {
+                            auto result =
+                                build_shader(u.translation->hlsl,
+                                             u.translation->target, flags);
+                            if (!result ||
+                                !sm2::dxil_container_signed(*result)) {
+                                const auto why = result ? " invalid container"
+                                                        : result.error();
+                                u.compile_error = name + why;
+                                u.variant_error = u.compile_error;
+                                return false;
+                            }
+                            bytes = std::move(*result);
+                        }
+                        if (!store.save(name, bytes.data(), bytes.size())) {
+                            u.write_error = name;
+                            return false;
+                        }
                     }
                     return true;
                 };
@@ -928,14 +1082,27 @@ CacheResult prepare_cache(const CacheJob& job) try {
                     }
                 }
                 std::lock_guard lock(io);
-                if (job.stop.stop_requested())
-                    return;
-                ++state.done;
-                if (job.progress)
-                    job.progress(state.done, state.total);
+                for (auto* entry : group) {
+                    if (job.stop.stop_requested())
+                        return;
+                    auto& member = entry->second;
+                    if (&member != &u) {
+                        member.compiled = u.compiled;
+                        member.signed_dxil = u.signed_dxil;
+                        member.variant_compiled = u.variant_compiled;
+                        member.compile_error = u.compile_error;
+                        member.variant_error = u.variant_error;
+                        if (!u.write_error.empty())
+                            member.write_error = u.write_error;
+                    }
+                    ++state.done;
+                    if (job.progress)
+                        job.progress(state.done, state.total);
+                }
             }
         };
         std::exception_ptr failure;
+        const auto jobs = job.jobs ? std::min(job.jobs, 16u) : player_workers();
         std::vector<std::jthread> threads;
         for (unsigned j = 0; j < jobs; ++j)
             threads.emplace_back([&] {
@@ -947,9 +1114,16 @@ CacheResult prepare_cache(const CacheJob& job) try {
                 }
             });
         threads.clear();
+        timing.workers = jobs;
+        timing.calls = calls.load();
+        timing.groups = work.size();
+        timing.compiler_us = compiler_us.load();
         if (failure)
             std::rethrow_exception(failure);
     }
+    timing.build_us = elapsed_us(build_start);
+    timing.save_us = store.save_us.load();
+    const auto report_start = Clock::now();
     state.generated = store.generated.load();
     state.reused = store.reused.load();
     if (job.stop.stop_requested())
@@ -1131,6 +1305,8 @@ CacheResult prepare_cache(const CacheJob& job) try {
         return fail(CacheError::incomplete, "incomplete cache, see report.txt");
     if (job.stop.stop_requested())
         return cancelled();
+    timing.report_us = elapsed_us(report_start);
+    const auto publish_start = Clock::now();
     if (store.pack && !store.pack->finish(job.stop)) {
         if (job.stop.stop_requested())
             return cancelled();
@@ -1151,6 +1327,7 @@ CacheResult prepare_cache(const CacheJob& job) try {
             write_file(out_dir / "verified.txt", stamp.data(), stamp.size());
         }
     }
+    timing.publish_us = elapsed_us(publish_start);
     return state;
 } catch (const std::exception& e) {
     return {CacheError::write, e.what()};

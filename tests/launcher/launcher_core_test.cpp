@@ -1188,7 +1188,7 @@ void test_uninstall() {
     const fs::path root = base / L"a" / L"ProjetOahu";
     const fs::path other = base / L"b" / L"ProjetOahu";
     const auto entry = uninstall_entry_for(root, "0.4.2", 5u << 20);
-    expect(entry.display_name == L"Projet Oʻahu" &&
+    expect(entry.display_name == L"Project Oʻahu" &&
                entry.display_version == L"0.4.2" &&
                entry.install_location == root.wstring() &&
                entry.uninstall_string ==
@@ -1213,6 +1213,8 @@ void test_uninstall() {
            "uninstall: entry read back");
     expect(refresh_uninstall_entry(*places, root, "0.5.0", false, error) &&
                read_uninstall_entry(*places)->display_version == L"0.5.0" &&
+               read_uninstall_entry(*places)->install_location ==
+                   root.wstring() &&
                read_uninstall_entry(*places)->estimated_size_kb == 5u * 1024,
            "uninstall: the entry follows the version, its size kept");
     // The root's bootstrap is there: the entry is that installation's.
@@ -1251,6 +1253,30 @@ void test_uninstall() {
     expect(create_shortcut(link, bootstrap, error) &&
                remove_shortcut_to(link, bootstrap, error) && !path_exists(link),
            "uninstall: this root's shortcut is removed");
+    // A shortcut under the former name takes the present one; another
+    // installation's, or one the player removed, is left alone.
+    const fs::path former = places->desktop / kFormerShortcutFileName;
+    expect(create_shortcut(former, other / L"ProjetOahu.exe", error) &&
+               rename_former_shortcuts(*places, root, error) &&
+               path_exists(former) && !path_exists(link),
+           "uninstall: another installation's former shortcut is kept");
+    expect(create_shortcut(former, bootstrap, error) &&
+               rename_former_shortcuts(*places, root, error) &&
+               !path_exists(former) && shortcut_target(link) == bootstrap,
+           "uninstall: a former shortcut takes the present name");
+    expect(remove_shortcut_to(link, bootstrap, error) &&
+               create_shortcut(link, other / L"ProjetOahu.exe", error) &&
+               create_shortcut(former, bootstrap, error) &&
+               rename_former_shortcuts(*places, root, error) &&
+               shortcut_target(former) == bootstrap &&
+               shortcut_target(link) == other / L"ProjetOahu.exe",
+           "uninstall: a former shortcut stays beside another "
+           "installation's");
+    expect(remove_shortcut_to(link, other / L"ProjetOahu.exe", error) &&
+               remove_shortcut_to(former, bootstrap, error) &&
+               rename_former_shortcuts(*places, root, error) &&
+               !path_exists(link) && !path_exists(former),
+           "uninstall: a removed shortcut is not made again");
 
     // The removal refuses what is not a root of the launcher: a relative
     // path, a folder of another name, a root without the launcher's pointer.
@@ -1375,6 +1401,25 @@ void test_uninstall() {
                uninstall_installation(request).code == "player-missing" &&
                is_plain_directory(root / L"joueur"),
            "uninstall: the profile is removed by the player mode only");
+    // The chosen parent and the shared cache are not owned by this root.
+    request.root = other;
+    request.purge_progress = false;
+    request.shader_programs = other.parent_path() / L"programs";
+    const auto personal = other.parent_path() / L"keep.txt";
+    expect(ensure_plain_directory(other.parent_path(), error) &&
+               write_new_file(personal, "mine", error) &&
+               ensure_plain_directory(request.shader_programs, error) &&
+               create_private_directory(other, error) &&
+               !create_private_directory(other, error) &&
+               ensure_plain_directory(other / L"etat", error) &&
+               write_new_file(other / L"etat" / L"courant.json", "{}", error) &&
+               ensure_plain_directory(other / L"programme", error) &&
+               write_new_file(other / L"ProjetOahu.exe", "bootstrap", error),
+           "custom installation owns only its new child");
+    const auto removed = uninstall_installation(request);
+    expect(removed.ok && removed.root_removed && is_plain_file(personal) &&
+               is_plain_directory(request.shader_programs),
+           "custom location: parent, personal file and external cache kept");
     RegDeleteTreeW(HKEY_CURRENT_USER, test_key.c_str());
     RegDeleteKeyW(HKEY_CURRENT_USER, test_key.c_str());
     // The tests' own key goes when no other test holds a key under it.

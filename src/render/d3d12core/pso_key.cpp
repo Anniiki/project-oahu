@@ -193,7 +193,9 @@ std::filesystem::path dxil_cache_path(const std::filesystem::path& root,
     if (program.variant == ProgramVariant::sprite)
         return root / ("sm2-t" + std::to_string(translator_version)) /
                "sprite1.gs.dxil";
-    const char* suffix = program.variant == ProgramVariant::clip ? ".clip.dxil"
+    const char* suffix =
+        program.variant == ProgramVariant::alpha_samples ? ".alpha-samples.dxil"
+        : program.variant == ProgramVariant::clip        ? ".clip.dxil"
                          : program.variant == ProgramVariant::alpha
                              ? ".alpha.dxil"
                              : ".dxil";
@@ -325,7 +327,8 @@ std::optional<PsoKey> decode_pso_key(std::span<const std::byte> bytes) {
     auto& s = key.state;
     const auto count = r.u32();
     if (key.vertex.variant > ProgramVariant::sprite ||
-        key.pixel.variant > ProgramVariant::sprite || count > kMaxElements) {
+        key.pixel.variant > ProgramVariant::alpha_samples ||
+        count > kMaxElements) {
         return std::nullopt;
     }
     s.elements.resize(count);

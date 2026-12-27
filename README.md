@@ -8,7 +8,7 @@ OpenTDU is a secondary reference. Its engine is neither imported nor linked.
 
 ## For players
 
-Try the controller preview with your own unmodified PC copy of Test Drive Unlimited 1.66 A. The launcher prepares a separate copy for the mod. You can keep playing the original game with your regular saves. The reconstructed game is still in development.
+Try the controller preview with your own PC copy of Test Drive Unlimited. It runs the original 1.66 A files, which the launcher can rebuild from a disc, an ISO file or an installed game you own. The launcher prepares a separate copy for the mod. You can keep playing the original game with your regular saves. The reconstructed game is still in development.
 
 On the [Releases page](https://github.com/Anniiki/project-oahu/releases), download the launcher archive (ZIP). Skip the source code downloads. Extract all files outside the game folder. Open `ProjetOahu.exe` and choose **Prepare the game**. To go back, close the preview and start your original game as usual. Developers can use [Downloads](docs/downloads.md).
 

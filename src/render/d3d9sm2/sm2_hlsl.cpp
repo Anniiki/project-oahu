@@ -103,8 +103,8 @@ struct InputSlot {
 
 class Translator {
   public:
-    explicit Translator(const Program& program)
-        : program_(program),
+    Translator(const Program& program, bool sample_inputs)
+        : program_(program), sample_inputs_(sample_inputs),
           vertex_(program.version.kind == ShaderKind::vertex),
           major_(program.version.major) {
         if (vertex_) {
@@ -131,6 +131,7 @@ class Translator {
     std::string sampler_functions() const;
 
     const Program& program_;
+    bool sample_inputs_;
     bool vertex_;
     std::uint8_t major_;
     std::uint32_t constant_limit_ = 256;
@@ -1196,22 +1197,28 @@ std::string Translator::assemble() {
          "    if (f == 6u) {\n        return a != r;\n    }\n"
          "    return a >= r;\n}\n"
          "#endif\n";
+    // A sample index alone would leave texture coordinates at the center.
+    // Only change interpolants, never SV_Position or VFACE.
+    const auto interpolation = [&](bool centroid) {
+        return sample_inputs_ ? "sample " : centroid ? "centroid " : "";
+    };
     t += "struct d3d9_ps_in {\n    float4 pos : SV_Position;\n";
     if (major_ < 3) {
         for (int n = 0; n < 2; ++n) {
             t += std::format("    {}float4 d{} : COLOR{};\n",
-                             ps_colors_centroid_[n] ? "centroid " : "", n, n);
+                             interpolation(ps_colors_centroid_[n]), n, n);
         }
         for (int n = 0; n < 8; ++n) {
             t +=
                 std::format("    {}float4 t{} : TEXCOORD{};\n",
-                            ps_texcoords_centroid_[n] ? "centroid " : "", n, n);
+                             interpolation(ps_texcoords_centroid_[n]), n, n);
         }
-        t += "    float fog : FOG;\n";
+        t += sample_inputs_ ? "    sample float fog : FOG;\n"
+                            : "    float fog : FOG;\n";
     } else {
         for (const auto& [n, slot] : inputs_) {
             t += std::format("    {}float4 v{} : {};\n",
-                             slot.centroid ? "centroid " : "", n,
+                             interpolation(slot.centroid), n,
                              usage_semantic(slot));
         }
     }
@@ -1346,8 +1353,9 @@ const char* refusal_kind_name(RefusalKind kind) {
     return "unknown";
 }
 
-std::expected<Translation, Refusal> translate_to_hlsl(const Program& program) {
-    Translator translator(program);
+std::expected<Translation, Refusal> translate_to_hlsl(const Program& program,
+                                                      bool sample_inputs) {
+    Translator translator(program, sample_inputs);
     return translator.run();
 }
 

@@ -1,4 +1,5 @@
 #include "shader_preparation.hpp"
+#include "tdur/launcher/platform.hpp"
 #include "tdur/render/d3d9sm2/cache.hpp"
 #include <atomic>
 #include <chrono>
@@ -40,38 +41,35 @@ bool pump_preparation_messages() noexcept {
     return true;
 }
 
-static bool show_progress(HWND owner, Apartment& apartment,
-                          Progress& progress) {
+static bool show_progress(HWND owner, Apartment& apartment, Progress& progress,
+                          Language locale) {
     if (FAILED(apartment.hr) ||
         FAILED(CoCreateInstance(CLSID_ProgressDialog, nullptr,
                                 CLSCTX_INPROC_SERVER,
                                 IID_PPV_ARGS(&progress.window))))
         return false;
     auto* ui = progress.window.Get();
-    const bool fr = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_FRENCH;
-    ui->SetTitle(L"Projet Oʻahu");
-    ui->SetLine(1,
-                fr ? L"Préparation du rendu D3D12 direct"
-                   : L"Preparing direct D3D12 rendering",
-                FALSE, nullptr);
-    ui->SetLine(2,
-                fr ? L"Annuler pour utiliser le rendu habituel."
-                   : L"Cancel to use the usual renderer.",
-                FALSE, nullptr);
+    ui->SetTitle(L"Project Oʻahu");
+    const auto title =
+        widen(translated(locale, "Preparing direct D3D12 rendering"));
+    const auto hint =
+        widen(translated(locale, "Cancel to use the usual renderer."));
+    ui->SetLine(1, title.c_str(), FALSE, nullptr);
+    ui->SetLine(2, hint.c_str(), FALSE, nullptr);
     if (FAILED(ui->StartProgressDialog(
             owner, nullptr, PROGDLG_MODAL | PROGDLG_NOTIME, nullptr)))
         return false;
     return true;
 }
 
-bool prepare_direct_renderer(const std::filesystem::path& game,
-                             void* parent) noexcept try {
+bool prepare_direct_renderer(const std::filesystem::path& game, void* parent,
+                             Language locale) noexcept try {
     namespace sm = tdur::render::d3d9sm2;
     sm::CacheJob job;
     job.game = game;
     job.cache = sm::player_cache_root();
     job.retail = true;
-    job.jobs = 8;
+    job.jobs = 0;
     job.indexed = true;
     job.fxc = true; // Windows compiler, no development kit on the player PC.
     if (job.cache.empty())
@@ -104,7 +102,7 @@ bool prepare_direct_renderer(const std::filesystem::path& game,
             return false;
         }
         if (!progress.window && steady_clock::now() >= show_at &&
-            !show_progress(owner, apartment, progress)) {
+            !show_progress(owner, apartment, progress, locale)) {
             stop.request_stop();
             return false;
         }

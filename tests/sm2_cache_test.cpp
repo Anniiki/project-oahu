@@ -3,10 +3,13 @@
 #include "tdur/render/d3d9dev/d3d9_device.hpp"
 #include "tdur/render/d3d9sm2/cache.hpp"
 #include "tdur/render/d3d9sm2/sm2_hlsl.hpp"
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <string_view>
 #include <windows.h>
 
 namespace fs = std::filesystem;
@@ -19,6 +22,12 @@ void expect(bool b, int line) {
                                  std::to_string(line));
 }
 #define CHECK(x) expect((x), __LINE__)
+
+static_assert(cache_workers(0, 0) == 1);
+static_assert(cache_workers(2, 2) == 1);
+static_assert(cache_workers(8, 2) == 6);
+static_assert(cache_workers(16, 4) == 12);
+static_assert(cache_workers(64, 4) == 16);
 
 int main() try {
     auto root = fs::temp_directory_path() /
@@ -221,6 +230,112 @@ int main() try {
     job.indexed = false;
     CHECK(run().error == CacheError::folder);
     CHECK(tdur::render::d3d9dev::drive_cache_present(job.cache));
+    // Two different CTAB names produce the same FXC inputs. Also include
+    // an exact duplicate and the independent vertex program.
+    job.fxc = job.indexed = true;
+    const auto pixel = fx::textured_ps20();
+    const auto length = pixel.size() * sizeof(uint32_t);
+    CHECK(off + 2 * length < image.size());
+    std::memcpy(image.data() + off, pixel.data(), length);
+    std::memcpy(image.data() + off + length, pixel.data(), length);
+    const auto label =
+        std::string_view(image.data() + off, length).find("gTint");
+    CHECK(label != std::string_view::npos);
+    image[off + label] = 'h';
+    put(off, fx::ps_version(2, 1));
+    emit();
+    auto bytes_of = [](const fs::path& path) {
+        std::ifstream file(path, std::ios::binary);
+        CHECK(file.good());
+        return std::string(std::istreambuf_iterator<char>(file), {});
+    };
+    auto packed = [&] { return job.cache / out.filename() / "programs.bin"; };
+    job.cache = root / "single";
+    const auto single = run();
+    CHECK(single && single.total == 3 && single.done == 3);
+    CHECK(single.timing.sources == 4 && single.timing.groups == 2);
+    CHECK(single.timing.calls == system_cache.timing.calls);
+    CHECK(single.generated == system_cache.generated + 6);
+    const auto expected = bytes_of(packed());
+
+    // Compile the other profile alone as an independent byte oracle.
+    const auto combined = image;
+    std::fill(image.begin() + 4096, image.end(), '\0');
+    std::memcpy(image.data() + 4096, combined.data() + off, length);
+    emit();
+    job.cache = root / "isolated";
+    const auto isolated = run();
+    CHECK(isolated && isolated.total == 1 && isolated.timing.calls == 5);
+    ProgramIndex both;
+    const auto together = root / "single" / out.filename() / "programs.bin";
+    CHECK(both.open(together, kTranslatorVersion));
+    for (const auto& path :
+         {packed(), root / "system32" / out.filename() / "programs.bin"}) {
+        CHECK(index.open(path, kTranslatorVersion));
+        for (const auto& [name, range] : index.entries())
+            CHECK(both.entries().at(name).hash == range.hash);
+    }
+    image = combined;
+    emit();
+    job.cache = root / "parallel";
+    job.jobs = 4;
+    const auto parallel = run();
+    CHECK(parallel && parallel.timing.calls == single.timing.calls);
+    CHECK(bytes_of(packed()) == expected);
+    CHECK(bytes_of(job.cache / "rapport.json") ==
+          bytes_of(root / "single" / "rapport.json"));
+    CHECK(bytes_of(job.cache / "rapport.txt") ==
+          bytes_of(root / "single" / "rapport.txt"));
+    namespace core = tdur::render::d3d12core;
+    job.cache = root / "resume";
+    CHECK(fs::create_directory(job.cache));
+    const auto list = job.cache / "pso-direct-win32.bin.keys";
+    CHECK(index.open(root / "single" / out.filename() / "programs.bin",
+                     kTranslatorVersion));
+    core::PsoKey key{};
+    key.translator_version = kTranslatorVersion;
+    for (const auto& [name, range] : index.entries()) {
+        if (name.ends_with(".alpha.dxil")) {
+            key.pixel.sha256 =
+                core::sha256_from_hex(name.substr(0, 64)).value();
+            break;
+        }
+    }
+    const std::vector keys{core::encode_pso_key(key),
+                           core::encode_pso_key(key)};
+    const auto hints = core::encode_key_list(keys);
+    CHECK(std::ofstream(list, std::ios::binary)
+              .write(reinterpret_cast<const char*>(hints.data()),
+                     static_cast<std::streamsize>(hints.size()))
+              .good());
+    job.jobs = 1;
+    std::stop_source pause;
+    job.stop = pause.get_token();
+    job.progress = [&](size_t n, size_t) {
+        if (n == 1)
+            pause.request_stop();
+    };
+    const auto stopped = run();
+    CHECK(stopped.error == CacheError::cancelled && stopped.done == 1);
+    CHECK(stopped.timing.prioritized == 1);
+    // One sprite, then the four variants of the hinted pixel group.
+    CHECK(stopped.timing.calls == 5);
+    CHECK(!fs::exists(packed()));
+    CHECK(!tdur::render::d3d9dev::drive_cache_present(job.cache));
+    const auto folder = packed().parent_path();
+    CHECK(fs::file_size(folder / "programs.journal") > 1);
+    std::ofstream(folder / "programs.journal", std::ios::app) << "torn";
+    job.jobs = 0;
+    job.stop = {};
+    job.progress = {};
+    std::ofstream(list, std::ios::binary) << "bad hint";
+    const auto restart = run();
+    CHECK(restart.timing.prioritized == 0);
+    CHECK(restart && !restart.fast && restart.reused == stopped.generated);
+    CHECK(restart.timing.calls + stopped.timing.calls == single.timing.calls);
+    CHECK(bytes_of(packed()) == expected && run().fast);
+    CHECK(!fs::exists(folder / "programs.journal"));
+    CHECK(!fs::exists(folder / "programs.partial"));
     fs::remove_all(root);
     std::cout
         << "cache interruption, recovery, repair, environment checks passed\n";

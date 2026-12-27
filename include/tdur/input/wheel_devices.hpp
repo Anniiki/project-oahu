@@ -106,6 +106,16 @@ class OpenDevice {
     int silent_ = 0;
 };
 
+struct XboxReading {
+    bool wheel{}; // false: gamepad subtype, manual setup only
+    DeviceState state;
+};
+using ReadXbox = std::optional<XboxReading> (*)(unsigned) noexcept;
+[[nodiscard]] std::optional<XboxReading> read_xbox(unsigned slot) noexcept;
+[[nodiscard]] DeviceState xbox_controls(std::int16_t x, std::int16_t y,
+                                        std::uint8_t gas, std::uint8_t brake,
+                                        std::uint16_t buttons) noexcept;
+
 struct Snapshot {
     std::vector<DeviceInfo> devices;
     std::vector<std::optional<DeviceState>> states; // one per device
@@ -121,7 +131,8 @@ class Watcher {
     // Without a window, the thread makes a hidden one of its own.
     Watcher(CreateDirectInput create, HWND window,
             std::vector<DeviceKey> wanted = {},
-            std::optional<ForceAxis> force_axis = std::nullopt);
+            std::optional<ForceAxis> force_axis = std::nullopt,
+            ReadXbox xbox = nullptr);
     Watcher(const Watcher&) = delete;
     Watcher& operator=(const Watcher&) = delete;
     ~Watcher();
@@ -134,6 +145,7 @@ class Watcher {
     void run(CreateDirectInput create, HWND window) noexcept;
     void watch(CreateDirectInput create, HWND window);
 
+    ReadXbox xbox_;
     std::vector<DeviceKey> wanted_;
     std::optional<ForceAxis> force_axis_;
     std::optional<Force> force_;

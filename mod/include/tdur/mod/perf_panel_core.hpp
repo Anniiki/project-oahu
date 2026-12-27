@@ -135,6 +135,16 @@ struct Image {
 struct Size {
     int width, height;
 };
+// Highest line of the game's GPS, measured in play: 448 of 720. The panel ends
+// above it whatever the picture.
+inline constexpr double map_top = 448.0 / 720.0;
+// Scale for a picture of `lines` lines, always rounded down.
+[[nodiscard]] double panel_scale(std::uint32_t lines) noexcept;
+struct Place {
+    int left, top;
+};
+// Corner of a panel `width` pixels wide.
+[[nodiscard]] Place panel_place(int width) noexcept;
 // Size of a view at `scale` (1 for a 720-line picture, 2 for 1440).
 [[nodiscard]] Size panel_size(View view, double scale) noexcept;
 void draw(const Content& content, View view, double scale, const Fonts& fonts,

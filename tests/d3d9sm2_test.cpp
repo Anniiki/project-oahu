@@ -167,6 +167,15 @@ void test_textured_pixel() {
     const auto program = parse(fx::textured_ps20(), "ps_2_0 textured");
     const auto t = translate(program, "ps_2_0 textured");
     check(t.target == "ps_6_0", "pixel target");
+    const auto samples = sm2::translate_to_hlsl(program, true);
+    const auto unchanged = sm2::translate_to_hlsl(program, false);
+    check(unchanged && unchanged->hlsl == t.hlsl &&
+              !contains(t.hlsl, "sample float4 t0") && samples &&
+              contains(samples->hlsl, "sample float4 t0 : TEXCOORD0") &&
+              contains(samples->hlsl, "sample float4 d0 : COLOR0") &&
+              contains(samples->hlsl, "d3d9_alpha_pass(o_c0.a)") &&
+              contains(samples->hlsl, "o.c0 = o_c0;"),
+          "sample interpolation leaves the alpha test and output intact");
     check(t.sampler_mask == 1 && t.sampler_types[0] == 2, "one 2D sampler");
     check(t.constants_used == 1, "c0 only");
     check(contains(t.hlsl, "register(b1)"), "pixel constants in b1");
@@ -193,6 +202,11 @@ void test_arithmetic() {
     check(program.constants.target == "ps_2_b", "ps_2_b CTAB target");
     const auto t = translate(program, "ps_2_x arithmetic");
     check(t.uses_texkill, "texkill");
+    const auto samples = sm2::translate_to_hlsl(program, true);
+    check(samples && samples->uses_texkill &&
+              contains(samples->hlsl, "if (any((r10).xyz < 0.0))") &&
+              contains(samples->hlsl, "sample float4 t0 : TEXCOORD0"),
+          "sample variant retains the original texkill");
     check(t.sampler_types[1] == 3, "cube sampler");
     check(contains(t.hlsl, "TextureCube<float4> d3d9_t1"), "cube texture");
     check(contains(t.hlsl, "r0 = d3d9_tex0_bias(i.t0);"), "texldb");

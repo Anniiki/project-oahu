@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(TDURecompilation VERSION 0.1.3 LANGUAGES C CXX)
+project(TDURecompilation VERSION 0.1.4 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -156,7 +156,7 @@ tdur_compile_options(tdur_wheel_map)
 add_library(tdur_wheel_devices STATIC src/input/wheel_devices.cpp)
 target_link_libraries(tdur_wheel_devices PUBLIC tdur_wheel_map dxguid)
 target_compile_definitions(tdur_wheel_devices PUBLIC
-    WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+    WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE PRIVATE _WIN32_WINNT=0x0A00)
 tdur_compile_options(tdur_wheel_devices)
 
 add_library(tdur_xtea_words STATIC src/crypto/xtea_words.cpp)
@@ -590,7 +590,7 @@ if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
     add_executable(tdur_sm2_cache tools/sm2_cache/sm2_cache_main.cpp)
     add_library(tdur_sm2_cache_core STATIC src/render/d3d9sm2/cache.cpp)
     target_link_libraries(tdur_sm2_cache_core PUBLIC tdur_d3d9sm2_dxc
-        PRIVATE bcrypt shell32 ole32)
+        PRIVATE bcrypt shell32 ole32 tdur_d3d12_core_logic)
     target_compile_definitions(tdur_sm2_cache_core PRIVATE
         WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
     tdur_compile_options(tdur_sm2_cache_core)

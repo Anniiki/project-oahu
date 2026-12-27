@@ -1,6 +1,5 @@
-// Draws every page of the launcher's window into PNG files, in French and in
-// English, without opening a window. The files let a
-// reviewer look at the layout; the tool checks that each one was written.
+// Draws every launcher page in seven languages at two sizes, without opening a
+// window. The tool checks file creation. Review the layout separately.
 
 #include "ui_window.hpp"
 
@@ -70,18 +69,37 @@ int run(int argc, wchar_t** argv) {
         "Play comes with a coming version of the launcher."};
     int failures = 0;
     int written = 0;
-    for (std::size_t page = 0; page < std::size(kPages); ++page) {
-        for (const auto language : {Language::french, Language::english}) {
-            PreviewRequest request;
-            request.page = kPages[page];
-            request.language = language;
-            request.update.phase = UpdatePhase::up_to_date;
-            request.update.installed = "0.3.0";
-            const std::string name =
-                std::string(kPageNames[page]) +
-                (language == Language::french ? "-fr.png" : "-en.png");
-            failures += write_preview(context, request, out / name);
-            ++written;
+    for (auto locale : kLanguages) {
+        for (bool compact : {false, true}) {
+            PreviewRequest view;
+            view.language = locale;
+            view.controller = true;
+            view.update.phase = UpdatePhase::up_to_date;
+            view.update.installed = "0.3.0";
+            if (compact) {
+                view.width = 1100;
+                view.height = 581;
+            }
+            const auto suffix = "-" + std::string(language_code(locale)) +
+                                (compact ? "-small.png" : ".png");
+            const auto save = [&](std::string name) {
+                failures += write_preview(context, view, out / (name + suffix));
+                ++written;
+            };
+            for (std::size_t page = 0; page < std::size(kPages); ++page) {
+                view.page = kPages[page];
+                view.rail_focus = false;
+                save(kPageNames[page]);
+            }
+            view.page = Page::uninstall;
+            view.uninstall = UninstallPhase::confirm;
+            save("remove-confirm");
+            view.page = Page::gameplay;
+            view.uninstall = UninstallPhase::none;
+            view.disc_setup = true;
+            save("install");
+            view.disc_refusal = true;
+            save("install-refused");
         }
     }
     // The home page in the states a player meets around an update.
@@ -119,6 +137,20 @@ int run(int argc, wchar_t** argv) {
         failures += write_preview(
             context, played,
             out / (french ? "home-played-fr.png" : "home-played-en.png"));
+        // With a player that brings our own program.
+        auto ours = context;
+        ours.capabilities.names = {"play", "native-client"};
+        failures += write_preview(
+            ours, played,
+            out / (french ? "home-program-fr.png" : "home-program-en.png"));
+        ++written;
+        auto narrow_ours = played;
+        narrow_ours.height = 620;
+        narrow_ours.width = 1100;
+        failures += write_preview(ours, narrow_ours,
+                                  out / (french ? "home-program-small-fr.png"
+                                                : "home-program-small-en.png"));
+        ++written;
         played.height = 620;
         played.width = 1100;
         played.rail_focus = true;
@@ -146,6 +178,22 @@ int run(int argc, wchar_t** argv) {
                                   out / (language == Language::french
                                              ? "gameplay-incomplete-fr.png"
                                              : "gameplay-incomplete-en.png"));
+        written += 2;
+    }
+    for (const auto language : {Language::french, Language::english}) {
+        PreviewRequest disc;
+        disc.page = Page::gameplay;
+        disc.language = language;
+        disc.disc_setup = true;
+        disc.width = 1100;
+        disc.height = 620;
+        const bool french = language == Language::french;
+        failures += write_preview(
+            context, disc, out / (french ? "disc-fr.png" : "disc-en.png"));
+        disc.disc_refusal = true;
+        failures += write_preview(
+            context, disc,
+            out / (french ? "disc-refused-fr.png" : "disc-refused-en.png"));
         written += 2;
     }
     // The wheel page: the assistant, then the commands of a wheel set up.
