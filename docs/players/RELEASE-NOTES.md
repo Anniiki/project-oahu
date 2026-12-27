@@ -1,6 +1,6 @@
-# Projet Oʻahu player preview 0.1.3
+# Project Oʻahu player preview 0.1.3
 
-## [Download Projet Oʻahu 0.1.3 for Windows](https://github.com/Anniiki/projet-oahu/releases/download/v0.1.3/ProjetOahu-0.1.3-windows.zip)
+## [Download Project Oʻahu 0.1.3 for Windows](https://github.com/Anniiki/project-oahu/releases/download/v0.1.3/ProjetOahu-0.1.3-windows.zip)
 
 **This ZIP is the only file you need.** The other files in the list below are for the launcher's automatic updates. If you already have the launcher, it updates itself when it opens.
 
@@ -84,7 +84,7 @@ Choose **Preferences** > **Create a test report** and attach the file. It holds 
 
 Keep crash files private. They can contain personal information.
 
-Open a [project issue](https://github.com/Anniiki/projet-oahu/issues).
+Open a [project issue](https://github.com/Anniiki/project-oahu/issues).
 
 ### Files
 

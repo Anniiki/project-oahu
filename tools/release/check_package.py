@@ -25,7 +25,7 @@ def check(source, directory):
     tag = manifest.get("tag", "")
     if not re.fullmatch(r"dev-\d{8}-" + re.escape(source[:7]), tag):
         raise ValueError("Unexpected development tag")
-    archive = directory / ("Projet-Oahu-" + tag + "-windows-x64.zip")
+    archive = directory / ("Project-Oahu-" + tag + "-windows-x64.zip")
     digest = sha256(archive.read_bytes()).hexdigest()
     if (directory / "SHA256SUMS.txt").read_text("ascii").strip() != digest + "  " + archive.name:
         raise ValueError("Archive checksum mismatch")

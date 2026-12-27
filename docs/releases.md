@@ -1,7 +1,7 @@
 # Development releases
 
 Validated subsystem milestones produce development snapshots on
-[GitHub Releases](https://github.com/Anniiki/projet-oahu/releases).
+[GitHub Releases](https://github.com/Anniiki/project-oahu/releases).
 Each snapshot identifies its exact public source commit, shipped tools,
 test scope, remaining work and SHA-256 checksums.
 

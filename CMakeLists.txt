@@ -1681,7 +1681,7 @@ endif()
 # Native driving HUD of the x64 client.
 include(cmake/native_hud.cmake)
 
-# Launcher of Projet Oahu and its signed updates (x64 only).
+# Launcher of Project Oahu and its signed updates (x64 only).
 if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
     add_subdirectory(src/launcher)
 endif()

@@ -31,7 +31,7 @@ def publish(repository, source, package_dir):
     tag = manifest["tag"]
     if not re.fullmatch(r"dev-\d{8}-" + re.escape(source[:7]), tag):
         raise ValueError("Unexpected development tag")
-    archive = package_dir / ("Projet-Oahu-" + tag + "-windows-x64.zip")
+    archive = package_dir / ("Project-Oahu-" + tag + "-windows-x64.zip")
     checksum = (package_dir / "SHA256SUMS.txt").read_text("ascii").strip()
     if checksum != sha256(archive.read_bytes()).hexdigest() + "  " + archive.name:
         raise ValueError("Archive checksum mismatch")

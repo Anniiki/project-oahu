@@ -1,4 +1,6 @@
-# Projet Oʻahu | Player FAQ (0.1.3)
+# Project Oʻahu | Player FAQ (0.1.3)
+
+> The project is now called **Project Oʻahu**. Version 0.1.3 still shows its former name, **Projet Oʻahu**, in the launcher, its shortcuts and Windows settings. The next version will change them by itself.
 
 Use this FAQ with the [Player Guide](PLAYER-GUIDE.md) for the controller preview. We checked preparing, playing and removing separately with test tools, not yet with the launcher's own buttons in one run.
 

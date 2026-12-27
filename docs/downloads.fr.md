@@ -3,7 +3,7 @@
 [English](downloads.md) | [Accueil](../README.fr.md)
 
 Les téléchargements vérifiés figurent sur la
-[page des releases](https://github.com/Anniiki/projet-oahu/releases).
+[page des releases](https://github.com/Anniiki/project-oahu/releases).
 
 Pour jouer, prenez l'archive du lanceur de la préversion. Le
 [guide du joueur](players/GUIDE-JOUEUR.fr.md) explique chaque étape.

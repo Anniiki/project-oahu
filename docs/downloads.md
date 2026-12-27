@@ -2,7 +2,7 @@
 
 [Français](downloads.fr.md) | [Home](../README.md)
 
-Reviewed downloads are listed on the [releases page](https://github.com/Anniiki/projet-oahu/releases).
+Reviewed downloads are listed on the [releases page](https://github.com/Anniiki/project-oahu/releases).
 
 To play, choose the launcher archive of the player preview. The
 [Player Guide](players/PLAYER-GUIDE.md) explains each step.

@@ -1,4 +1,6 @@
-# Projet Oʻahu | Guide du joueur
+# Project Oʻahu | Guide du joueur
+
+> Le projet s’appelle maintenant **Project Oʻahu**. La version 0.1.3 affiche encore son ancien nom, **Projet Oʻahu**, dans le lanceur, ses raccourcis et les paramètres de Windows. La prochaine version les changera d’elle-même.
 
 Jouez à la manette avec votre exemplaire PC de Test Drive Unlimited. Le lanceur prépare une copie séparée pour la préversion. Nous avons vérifié la préparation, le jeu et la désinstallation séparément, avec des outils d’essai, pas encore d’une traite depuis les boutons du lanceur.
 
@@ -14,7 +16,7 @@ Le projet a dessiné les icônes des touches Xbox et PlayStation. Leurs tables u
 
 ## 1. Installer le lanceur et préparer le jeu
 
-1. Sur la [page des versions](https://github.com/Anniiki/projet-oahu/releases), téléchargez le fichier ZIP du lanceur de la préversion. Vous n’avez pas besoin des fichiers de code source.
+1. Sur la [page des versions](https://github.com/Anniiki/project-oahu/releases), téléchargez le fichier ZIP du lanceur de la préversion. Vous n’avez pas besoin des fichiers de code source.
 2. Dans l’Explorateur de fichiers, faites un clic droit sur le ZIP et choisissez **Extraire tout**. Choisissez un nouveau dossier en dehors du dossier du jeu. Gardez tous les fichiers ensemble.
 3. Dans le nouveau dossier, double-cliquez sur `ProjetOahu.exe`. Le programme installe et ouvre le lanceur. Cherchez **Projet Oʻahu** sur le bureau ou dans le menu Démarrer. Si aucun des deux raccourcis ne peut être créé, un message indique où le programme est installé.
 4. Choisissez **Préparer le jeu**. Si le lanceur le demande, sélectionnez le dossier du jeu d’origine. Le lanceur crée une copie séparée. La première fois, il copie dans le profil de la préversion les sauvegardes du jeu disponibles sur ce PC dans Documents. S’il n’en trouve aucune, vous commencez avec un profil vide.
@@ -104,4 +106,4 @@ Dans le lanceur, choisissez **Préférences** > **Créer un rapport de test**. L
 
 Décrivez le problème. Ajoutez le message de dernière session si vous l’avez, votre version de Windows et votre modèle de manette. Retirez les noms et chemins personnels. Gardez les fichiers de plantage pour vous. Ils peuvent contenir des informations privées.
 
-Ouvrez un [signalement sur le projet](https://github.com/Anniiki/projet-oahu/issues).
+Ouvrez un [signalement sur le projet](https://github.com/Anniiki/project-oahu/issues).

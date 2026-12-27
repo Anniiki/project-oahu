@@ -60,10 +60,10 @@ def cpack_archive(payload, archive, version, cpack):
     # CPack's generated install scripts also interpret list/glob/variable syntax.
     validate_cpack_path(archive.parent)
     variables = {
-        "CPACK_GENERATOR": "ZIP", "CPACK_PACKAGE_NAME": "Projet-Oahu-Tools",
+        "CPACK_GENERATOR": "ZIP", "CPACK_PACKAGE_NAME": "Project-Oahu-Tools",
         "CPACK_PACKAGE_VERSION": version,
         "CPACK_PACKAGE_DESCRIPTION_SUMMARY": "Development inspection tools",
-        "CPACK_PACKAGE_DESCRIPTION": "Projet Oahu development inspection tools for Windows x64",
+        "CPACK_PACKAGE_DESCRIPTION": "Project Oahu development inspection tools for Windows x64",
         "CPACK_PACKAGE_FILE_NAME": archive.stem,
         "CPACK_PACKAGE_DIRECTORY": archive.parent.as_posix(),
         "CPACK_INSTALLED_DIRECTORIES": payload.as_posix() + ";/",
@@ -198,7 +198,7 @@ def package(repo, build_dir, output_dir, report, cpack=None):
     for source_name, dest in DOCUMENTS.items():
         shutil.copyfile(repo / source_name, payload / dest)
     (payload / "README.txt").write_text(
-        "Projet Oahu development inspection tools - Windows x64\n\n"
+        "Project Oahu development inspection tools - Windows x64\n\n"
         "The complete playable client and final installer remain under reconstruction.\n"
         "The five tools and every accompanying file are listed in manifest.json.\n"
         "Provide your own local TDU PC data. No commercial game files are included.\n\n"
@@ -211,7 +211,7 @@ def package(repo, build_dir, output_dir, report, cpack=None):
         "tdur_view_texture.exe --help\n"
         "tdur_view_mesh.exe --help\n\n"
         "These tools read game data without installing or modifying the game.\n"
-        "Source and evidence: https://github.com/Anniiki/projet-oahu\n",
+        "Source and evidence: https://github.com/Anniiki/project-oahu\n",
         encoding="utf-8")
     rows = []
     for item in sorted(payload.iterdir()):
@@ -237,7 +237,7 @@ def package(repo, build_dir, output_dir, report, cpack=None):
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     if {p.name for p in payload.iterdir()} != PACKAGE_FILES:
         raise ValueError("Package inventory differs from its allowlist")
-    archive = output_dir / ("Projet-Oahu-" + tag + "-windows-x64.zip")
+    archive = output_dir / ("Project-Oahu-" + tag + "-windows-x64.zip")
     cpack_archive(payload, archive, version, cpack)
     verify_archive(archive, manifest)
     digest = sha256(archive.read_bytes()).hexdigest()

@@ -1,4 +1,4 @@
-# Projet Oʻahu
+# Project Oʻahu
 
 [Français](README.fr.md)
 
@@ -10,7 +10,7 @@ OpenTDU is a secondary reference. Its engine is neither imported nor linked.
 
 Try the controller preview with your own unmodified PC copy of Test Drive Unlimited 1.66 A. The launcher prepares a separate copy for the mod. You can keep playing the original game with your regular saves. The reconstructed game is still in development.
 
-On the [Releases page](https://github.com/Anniiki/projet-oahu/releases), download the launcher archive (ZIP). Skip the source code downloads. Extract all files outside the game folder. Open `ProjetOahu.exe` and choose **Prepare the game**. To go back, close the preview and start your original game as usual. Developers can use [Downloads](docs/downloads.md).
+On the [Releases page](https://github.com/Anniiki/project-oahu/releases), download the launcher archive (ZIP). Skip the source code downloads. Extract all files outside the game folder. Open `ProjetOahu.exe` and choose **Prepare the game**. To go back, close the preview and start your original game as usual. Developers can use [Downloads](docs/downloads.md).
 
 See the [Player Guide](docs/players/PLAYER-GUIDE.md) to remove the preview and keep your progress, the
 [FAQ](docs/players/FAQ.md) and the [release notes](docs/players/RELEASE-NOTES.md).
@@ -117,6 +117,6 @@ captures are excluded.
 ## License
 
 Project code is released under the [MIT License](LICENSE), copyright
-Anniiki and the contributors to Projet Oʻahu. Third-party code retains its
+Anniiki and the contributors to Project Oʻahu. Third-party code retains its
 own notices, including [Microsoft Detours](mod/src/vendor/detours/LICENSE.md).
 This repository does not include the game executable or its original archives.

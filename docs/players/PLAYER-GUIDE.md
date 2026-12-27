@@ -1,4 +1,6 @@
-# Projet Oʻahu | Player Guide
+# Project Oʻahu | Player Guide
+
+> The project is now called **Project Oʻahu**. Version 0.1.3 still shows its former name, **Projet Oʻahu**, in the launcher, its shortcuts and Windows settings. The next version will change them by itself.
 
 Use a controller with your own PC copy of Test Drive Unlimited. The launcher prepares a separate copy for the preview. We checked preparing, playing and removing separately with test tools, not yet with the launcher's own buttons in one run.
 
@@ -14,7 +16,7 @@ The project drew the Xbox and PlayStation button icons. Their tables use texture
 
 ## 1. Install and prepare the game
 
-1. On the [Releases page](https://github.com/Anniiki/projet-oahu/releases), download the player preview ZIP containing the launcher. Skip the source code files.
+1. On the [Releases page](https://github.com/Anniiki/project-oahu/releases), download the player preview ZIP containing the launcher. Skip the source code files.
 2. In File Explorer, right-click the ZIP and choose **Extract All**. Pick a new folder outside the game folder. Keep all the files together.
 3. In the new folder, double-click `ProjetOahu.exe`. It installs and opens the launcher. Look for **Projet Oʻahu** on your desktop or Start menu. If neither shortcut can be created, a message shows where the program is installed.
 4. Choose **Prepare the game**. If asked, select your original game folder. The launcher makes a separate copy. The first time, it copies the game saves available locally in Windows Documents into your preview profile. If it finds none, you start with an empty profile.
@@ -104,4 +106,4 @@ In the launcher, choose **Preferences** > **Create a test report**. Read the fil
 
 Describe the problem. Include the last session message if available, your Windows version and controller model. Remove names and personal paths. Keep crash files private. They can contain personal information.
 
-Open a [project issue](https://github.com/Anniiki/projet-oahu/issues).
+Open a [project issue](https://github.com/Anniiki/project-oahu/issues).

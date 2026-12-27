@@ -1,6 +1,6 @@
 [English](README.md)
 
-# Projet Oʻahu
+# Project Oʻahu
 
 Reconstruction indépendante de **Test Drive Unlimited PC MC 1.66 A** en
 C++ récent pour Windows x64, fondée sur le comportement du binaire officiel.
@@ -11,7 +11,7 @@ OpenTDU est une référence secondaire ; son moteur n’est pas importé ni lié
 Jouez à la manette avec votre exemplaire PC du jeu, en version 1.66 A non
 modifiée. Le lanceur prépare une copie séparée ; votre jeu et vos
 sauvegardes habituels restent à part. Téléchargez le ZIP du lanceur sur la
-[page des versions](https://github.com/Anniiki/projet-oahu/releases), pas
+[page des versions](https://github.com/Anniiki/project-oahu/releases), pas
 les archives du code. Extrayez tout hors du dossier du jeu, ouvrez
 `ProjetOahu.exe`, puis choisissez **Préparer le jeu**.
 
@@ -113,6 +113,6 @@ adresses et les commandes de vérification lors de la traduction.
 ## Licence
 
 Le code du projet est publié sous [licence MIT](LICENSE), copyright
-Anniiki et les contributeurs de Projet Oʻahu. Le code tiers conserve ses
+Anniiki et les contributeurs de Project Oʻahu. Le code tiers conserve ses
 propres mentions, dont [Microsoft Detours](mod/src/vendor/detours/LICENSE.md).
 Le dépôt ne contient ni le programme du jeu ni ses archives d’origine.
