@@ -430,6 +430,9 @@ def main() -> int:
         if args.expect_source_mutant:
             need(exit_code.value != 0 and new_source_file, "Source-write mutation was not caught")
         else:
+            said = private / "witness-failures.txt"
+            if exit_code.value != 0 and said.is_file():
+                print(f"Failures of {witness.name}:\n" + said.read_text("ascii"), flush=True)
             need(exit_code.value == 0, f"Witness failed with exit code {exit_code.value:#x}; inspect {log}")
             need(not new_source_file, "New source file escaped the guard")
             for event in ("hooks-installed-pre-entry", "folder-a-redirected", "folder-w-redirected",

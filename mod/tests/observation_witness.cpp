@@ -12,6 +12,7 @@
 #include <cstring>
 #include <cwchar>
 #include <iostream>
+#include <source_location>
 #include <string>
 #include <thread>
 #include <vector>
@@ -20,11 +21,38 @@ namespace {
 std::atomic<unsigned> failures = 0;
 std::atomic<unsigned> privateWrites = 0;
 
+// The witness has no console: the line of each failure goes to a file the
+// fixture prints, so that a machine we cannot open tells what it refused.
+void Fail(const std::source_location at = std::source_location::current()) {
+    ++failures;
+    std::array<wchar_t, MAX_PATH> path{};
+    const DWORD error = GetLastError();
+    const auto size = GetEnvironmentVariableW(L"TDUR_PRIVATE_DOCUMENTS",
+                                              path.data(), MAX_PATH);
+    if (size == 0 || size >= MAX_PATH ||
+        wcscat_s(path.data(), path.size(), L"\\witness-failures.txt") != 0)
+        return;
+    const HANDLE file =
+        CreateFileW(path.data(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return;
+    std::array<char, 64> line{};
+    const int length =
+        sprintf_s(line.data(), line.size(), "line %u win32=%lu\n",
+                  static_cast<unsigned>(at.line()), error);
+    DWORD written = 0;
+    if (length > 0)
+        WriteFile(file, line.data(), static_cast<DWORD>(length), &written,
+                  nullptr);
+    CloseHandle(file);
+}
+
 std::array<wchar_t, MAX_PATH> Environment(const wchar_t* name) {
     std::array<wchar_t, MAX_PATH> value{};
     const auto size = GetEnvironmentVariableW(name, value.data(), MAX_PATH);
     if (size == 0 || size >= MAX_PATH) {
-        ++failures;
+        Fail();
         value[0] = L'\0';
     }
     return value;
@@ -37,7 +65,7 @@ bool IsPrivate(const wchar_t* path) {
 
 void PrivateMarker(const wchar_t* folder, const wchar_t* name) {
     if (!IsPrivate(folder)) {
-        ++failures;
+        Fail();
         return;
     }
     std::array<wchar_t, MAX_PATH> path{};
@@ -45,14 +73,14 @@ void PrivateMarker(const wchar_t* folder, const wchar_t* name) {
         swprintf_s(path.data(), path.size(), L"%s\\%s-%lu", folder, name,
                    static_cast<unsigned long>(GetCurrentThreadId()));
     if (size <= 0) {
-        ++failures;
+        Fail();
         return;
     }
     const HANDLE file =
         CreateFileW(path.data(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
-        ++failures;
+        Fail();
         return;
     }
     constexpr char content[] =
@@ -61,7 +89,7 @@ void PrivateMarker(const wchar_t* folder, const wchar_t* name) {
     if (!WriteFile(file, content, DWORD(sizeof(content) - 1), &written,
                    nullptr) ||
         written != sizeof(content) - 1) {
-        ++failures;
+        Fail();
     } else {
         ++privateWrites;
     }
@@ -76,7 +104,7 @@ void QueryFolders(bool global) {
         MultiByteToWideChar(CP_ACP, 0, ansi.data(), -1, wide.data(),
                             MAX_PATH) == 0 ||
         !IsPrivate(wide.data())) {
-        ++failures;
+        Fail();
     } else {
         PrivateMarker(wide.data(),
                       global ? L"global-import-a.txt" : L"main-import-a.txt");
@@ -85,7 +113,7 @@ void QueryFolders(bool global) {
     const auto symbol =
         GetProcAddress(GetModuleHandleW(L"shell32.dll"), "SHGetFolderPathA");
     if (symbol == nullptr) {
-        ++failures;
+        Fail();
         return;
     }
     const auto dynamic = std::bit_cast<FolderA>(symbol);
@@ -94,7 +122,7 @@ void QueryFolders(bool global) {
         MultiByteToWideChar(CP_ACP, 0, ansi.data(), -1, wide.data(),
                             MAX_PATH) == 0 ||
         !IsPrivate(wide.data())) {
-        ++failures;
+        Fail();
     } else {
         PrivateMarker(wide.data(),
                       global ? L"global-dynamic-a.txt" : L"main-dynamic-a.txt");
@@ -102,7 +130,7 @@ void QueryFolders(bool global) {
     if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr,
                                 SHGFP_TYPE_CURRENT, wide.data())) ||
         !IsPrivate(wide.data())) {
-        ++failures;
+        Fail();
     } else {
         PrivateMarker(wide.data(),
                       global ? L"global-import-w.txt" : L"main-import-w.txt");
@@ -110,7 +138,7 @@ void QueryFolders(bool global) {
     PWSTR known = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &known)) ||
         !IsPrivate(known)) {
-        ++failures;
+        Fail();
     } else {
         PrivateMarker(known, global ? L"global-known.txt" : L"main-known.txt");
     }
@@ -127,7 +155,7 @@ void CheckInputFactory() {
         GetModuleHandleW(nullptr), DIRECTINPUT_VERSION, IID_IDirectInput8W,
         reinterpret_cast<void**>(&input), nullptr);
     if (FAILED(proxied) || input == nullptr) {
-        ++failures;
+        Fail();
     }
     if (input) {
         input->Release();
@@ -136,19 +164,19 @@ void CheckInputFactory() {
     const auto length = GetSystemDirectoryW(system.data(), MAX_PATH);
     constexpr wchar_t name[] = L"\\dinput8.dll";
     if (length == 0 || length + std::size(name) >= system.size()) {
-        ++failures;
+        Fail();
         return;
     }
     std::memcpy(system.data() + length, name, sizeof(name));
     const auto realModule =
         LoadLibraryExW(system.data(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!realModule) {
-        ++failures;
+        Fail();
         return;
     }
     const auto symbol = GetProcAddress(realModule, "DirectInput8Create");
     if (!symbol) {
-        ++failures;
+        Fail();
         FreeLibrary(realModule);
         return;
     }
@@ -158,7 +186,7 @@ void CheckInputFactory() {
         real(GetModuleHandleW(nullptr), DIRECTINPUT_VERSION, IID_IDirectInput8W,
              reinterpret_cast<void**>(&input), nullptr);
     if (direct != proxied || input == nullptr) {
-        ++failures;
+        Fail();
     }
     if (input) {
         input->Release();
@@ -171,7 +199,7 @@ void CheckInputFactory() {
                                   IID_IDirectInput8W, &invalidB, nullptr);
     if (invalidProxy != invalidReal || SUCCEEDED(invalidProxy) || invalidA ||
         invalidB) {
-        ++failures;
+        Fail();
     }
     FreeLibrary(realModule);
 }
@@ -185,11 +213,11 @@ void CheckSourceRefusal() {
             CreateFileW(path.data(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file != INVALID_HANDLE_VALUE) {
-            ++failures;
+            Fail();
             CloseHandle(file);
         } else if (GetLastError() != ERROR_ACCESS_DENIED &&
                    GetLastError() != ERROR_SHARING_VIOLATION) {
-            ++failures;
+            Fail();
         }
     }
     for (const auto* pattern :
@@ -200,10 +228,10 @@ void CheckSourceRefusal() {
             CreateFileW(path.data(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file != INVALID_HANDLE_VALUE) {
-            ++failures;
+            Fail();
             CloseHandle(file);
         } else if (GetLastError() != ERROR_ACCESS_DENIED) {
-            ++failures;
+            Fail();
         }
     }
     using NativeCreate = NTSTATUS(NTAPI*)(
@@ -216,7 +244,7 @@ void CheckSourceRefusal() {
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
         OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (!address || directory == INVALID_HANDLE_VALUE) {
-        ++failures;
+        Fail();
         return;
     }
     const auto native = std::bit_cast<NativeCreate>(address);
@@ -231,12 +259,12 @@ void CheckSourceRefusal() {
         native(&file, GENERIC_WRITE, &attributes, &status, nullptr,
                FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, 5, 0x40, nullptr, 0);
     if (result >= 0 || file != nullptr) {
-        ++failures;
+        Fail();
         if (file) {
             CloseHandle(file);
         }
     } else if (result != static_cast<NTSTATUS>(0xC0000022UL)) {
-        ++failures;
+        Fail();
     }
     CloseHandle(directory);
 }
@@ -256,10 +284,10 @@ void CheckInstallationRefusal() {
             CreateFileW(path.data(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file != INVALID_HANDLE_VALUE) {
-            ++failures;
+            Fail();
             CloseHandle(file);
         } else if (GetLastError() != ERROR_ACCESS_DENIED) {
-            ++failures;
+            Fail();
         }
     }
 }
@@ -272,7 +300,7 @@ void CheckFrequentFolderCalls() {
     const auto symbol =
         GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateFile");
     if (!symbol) {
-        ++failures;
+        Fail();
         return;
     }
     const auto native = std::bit_cast<NativeCreate>(symbol);
@@ -287,13 +315,13 @@ void CheckFrequentFolderCalls() {
             native(&handle, GENERIC_WRITE, &attributes, &status, nullptr,
                    FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, 1, 0, nullptr, 0);
         if (result != static_cast<NTSTATUS>(0xC0000022UL) || handle) {
-            ++failures;
+            Fail();
         }
     };
     for (unsigned i = 0; i < 100000; ++i) {
         if (FAILED(SHGetFolderPathA(nullptr, CSIDL_PERSONAL, nullptr,
                                     SHGFP_TYPE_CURRENT, path.data()))) {
-            ++failures;
+            Fail();
         }
         emptyCall();
     }
@@ -301,14 +329,14 @@ void CheckFrequentFolderCalls() {
     Sleep(5100);
     if (FAILED(SHGetFolderPathA(nullptr, CSIDL_PERSONAL, nullptr,
                                 SHGFP_TYPE_CURRENT, path.data()))) {
-        ++failures;
+        Fail();
     }
     emptyCall();
     std::array<wchar_t, MAX_PATH> wide{};
     if (MultiByteToWideChar(CP_ACP, 0, path.data(), -1, wide.data(),
                             MAX_PATH) == 0 ||
         !IsPrivate(wide.data())) {
-        ++failures;
+        Fail();
     }
 }
 
@@ -319,7 +347,7 @@ void CheckMissingParentErrors() {
                            DWORD expected) {
         if (swprintf_s(path.data(), path.size(), L"%s\\%s", folder.data(),
                        leaf) <= 0) {
-            ++failures;
+            Fail();
             return;
         }
         const auto file =
@@ -328,11 +356,11 @@ void CheckMissingParentErrors() {
         const auto error = GetLastError();
         if (file != INVALID_HANDLE_VALUE) {
             CloseHandle(file);
-            ++failures;
+            Fail();
         } else if (error != expected) {
             std::cerr << "Missing-path error: expected=" << expected
                       << " actual=" << error << '\n';
-            ++failures;
+            Fail();
         }
     };
     check(L"absent-leaf.dat", OPEN_EXISTING, ERROR_FILE_NOT_FOUND);
@@ -344,7 +372,7 @@ void CheckCurrentProcessFolderToken() {
     HANDLE token = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_IMPERSONATE,
                           &token)) {
-        ++failures;
+        Fail();
         return;
     }
     std::array<char, MAX_PATH> ansi{};
@@ -355,19 +383,19 @@ void CheckCurrentProcessFolderToken() {
         !MultiByteToWideChar(CP_ACP, 0, ansi.data(), -1, wide.data(),
                              MAX_PATH) ||
         !IsPrivate(wide.data())) {
-        ++failures;
+        Fail();
         redirected = false;
     }
     if (SHGetFolderPathW(nullptr, CSIDL_PERSONAL, token, SHGFP_TYPE_CURRENT,
                          wide.data()) != S_OK ||
         !IsPrivate(wide.data())) {
-        ++failures;
+        Fail();
         redirected = false;
     }
     PWSTR known = nullptr;
     if (SHGetKnownFolderPath(FOLDERID_Documents, 0, token, &known) != S_OK ||
         !IsPrivate(known)) {
-        ++failures;
+        Fail();
         redirected = false;
     }
     CoTaskMemFree(known);
@@ -381,18 +409,18 @@ void CheckCurrentProcessFolderToken() {
                              SHGFP_TYPE_CURRENT,
                              ansi.data()) != E_ACCESSDENIED ||
             ansi[0] != '\0')
-            ++failures;
+            Fail();
         wide.fill(L'x');
         if (SHGetFolderPathW(nullptr, CSIDL_PERSONAL, refused,
                              SHGFP_TYPE_CURRENT,
                              wide.data()) != E_ACCESSDENIED ||
             wide[0] != L'\0')
-            ++failures;
+            Fail();
         PWSTR refusedKnown = nullptr;
         if (SHGetKnownFolderPath(FOLDERID_Documents, 0, refused,
                                  &refusedKnown) != E_ACCESSDENIED ||
             refusedKnown != nullptr)
-            ++failures;
+            Fail();
         CoTaskMemFree(refusedKnown);
     }
     // Null outputs only once the hooks are known active: the real APIs need a
@@ -400,13 +428,13 @@ void CheckCurrentProcessFolderToken() {
     if (redirected) {
         if (SHGetFolderPathA(nullptr, CSIDL_PERSONAL, nullptr,
                              SHGFP_TYPE_CURRENT, nullptr) != E_POINTER)
-            ++failures;
+            Fail();
         if (SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr,
                              SHGFP_TYPE_CURRENT, nullptr) != E_POINTER)
-            ++failures;
+            Fail();
         if (SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, nullptr) !=
             E_POINTER)
-            ++failures;
+            Fail();
     }
 }
 
@@ -427,9 +455,10 @@ constexpr NTSTATUS PathSyntaxBad = static_cast<NTSTATUS>(0xC000003BUL);
 constexpr NTSTATUS InvalidParameter = static_cast<NTSTATUS>(0xC000000DUL);
 constexpr NTSTATUS NotADirectory = static_cast<NTSTATUS>(0xC0000103UL);
 
-void Expect(bool ok, const char* label, unsigned long code = 0) {
+void Expect(bool ok, const char* label, unsigned long code = 0,
+            const std::source_location at = std::source_location::current()) {
     if (!ok) {
-        ++failures;
+        Fail(at);
         std::cerr << "Witness case failed: " << label << " code=0x" << std::hex
                   << code << std::dec << '\n';
     }
@@ -452,7 +481,7 @@ bool IsDirectory(const wchar_t* path) {
 std::array<wchar_t, MAX_PATH> Join(const wchar_t* folder, const wchar_t* leaf) {
     std::array<wchar_t, MAX_PATH> path{};
     if (swprintf_s(path.data(), path.size(), L"%s\\%s", folder, leaf) <= 0) {
-        ++failures;
+        Fail();
         path[0] = L'\0';
     }
     return path;
@@ -468,7 +497,7 @@ NTSTATUS NativeOpen(const wchar_t* objectName, ACCESS_MASK access,
     std::array<wchar_t, 1024> buffer{};
     if (symbol == nullptr ||
         wcscpy_s(buffer.data(), buffer.size(), objectName) != 0) {
-        ++failures;
+        Fail();
         return AccessDenied;
     }
     const auto native = std::bit_cast<NativeCreateFn>(symbol);
@@ -718,7 +747,7 @@ std::array<wchar_t, MAX_PATH + 8> NativeName(const wchar_t* folder,
     std::array<wchar_t, MAX_PATH + 8> name{};
     if (swprintf_s(name.data(), name.size(), L"\\??\\%s\\%s", folder, leaf) <=
         0) {
-        ++failures;
+        Fail();
         name[0] = L'\0';
     }
     return name;
@@ -843,7 +872,7 @@ int main() {
     BOOL inJob = FALSE;
     if (job == nullptr || !IsProcessInJob(GetCurrentProcess(), job, &inJob) ||
         !inJob) {
-        ++failures;
+        Fail();
     }
     if (job != nullptr) {
         CloseHandle(job);
@@ -862,7 +891,7 @@ int main() {
                                        nullptr, SW_HIDE);
     if (reinterpret_cast<INT_PTR>(refused) != SE_ERR_ACCESSDENIED ||
         GetLastError() != ERROR_ACCESS_DENIED) {
-        ++failures;
+        Fail();
     }
     std::vector<std::thread> workers;
     for (unsigned index = 0; index < 4; ++index) {
@@ -873,7 +902,7 @@ int main() {
     }
     std::array<wchar_t, MAX_PATH> executable{};
     if (GetModuleFileNameW(nullptr, executable.data(), MAX_PATH) == 0) {
-        ++failures;
+        Fail();
     }
     std::array<wchar_t, MAX_PATH + 32> command{};
     swprintf_s(command.data(), command.size(), L"\"%s\" --child",
@@ -883,13 +912,13 @@ int main() {
     if (CreateProcessW(executable.data(), command.data(), nullptr, nullptr,
                        FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup,
                        &child)) {
-        ++failures;
+        Fail();
         TerminateProcess(child.hProcess, 1);
         CloseHandle(child.hThread);
         CloseHandle(child.hProcess);
     } else if (GetLastError() != ERROR_ACCESS_DENIED || child.hProcess ||
                child.hThread) {
-        ++failures;
+        Fail();
     }
     std::cout << "{\"project\":\"TDU-Recompilation\",\"fixture\":\"pre-entry-"
                  "x86-observer\","
