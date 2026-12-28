@@ -49,6 +49,9 @@ bool is_game_folder_path(const std::filesystem::path& folder);
 // a is b, or one of them is inside the other (case ignored).
 bool folders_overlap(const std::filesystem::path& a,
                      const std::filesystem::path& b);
+// A folder above `path` holds a game (its program or Euro\Bnk), known to the
+// launcher or not.
+bool below_game_folder(const std::filesystem::path& path);
 
 // The usual places of the game on the given fixed disks (their letters):
 // for each disk, the registered path's place on it, then

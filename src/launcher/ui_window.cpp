@@ -583,6 +583,8 @@ class LauncherWindow {
     // session without its window.
     PresenceSession presence_;
     bool presence_tried_ = false;
+    bool presence_missing_said_ = false;
+    std::uint64_t session_tick_ = 0;
     std::uint64_t session_start_ms_ = 0;
     bool close_after_session_ = false;
     // The games played, for the home page. While a game runs: its folder and
@@ -2677,6 +2679,8 @@ void LauncherWindow::start_session() {
     session_process_ = static_cast<HANDLE>(started.process->process);
     session_report_ = started.report;
     session_start_ms_ = unix_ms_now();
+    presence_missing_said_ = false;
+    session_tick_ = GetTickCount64();
     live_pid_ = 0;
     live_state_.reset();
     live_game_folder_.clear();
@@ -2858,6 +2862,11 @@ void LauncherWindow::poll_session() {
             presence_tried_ = true;
             if (!live->ended)
                 start_presence(live->game, live->documents);
+        } else if (!presence_missing_said_ &&
+                   GetTickCount64() - session_tick_ > 180000) {
+            // Said once: a silent wait once hid that no player wrote it.
+            presence_missing_said_ = true;
+            log("presence: no live record of the session yet, " + error);
         }
     }
 }

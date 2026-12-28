@@ -3,7 +3,7 @@
 # that nothing has to be installed on a player's machine.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-set(TDUR_LAUNCHER_VERSION "0.1.4" CACHE STRING
+set(TDUR_LAUNCHER_VERSION "0.1.5" CACHE STRING
     "Version of the launcher package (MAJOR.MINOR.PATCH)")
 
 set(tdur_launcher_core_sources
@@ -71,7 +71,7 @@ function(tdur_launcher_library name)
     target_compile_definitions(${name} PUBLIC
         WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 UNICODE _UNICODE)
     target_link_libraries(${name} PUBLIC bcrypt winhttp shell32 advapi32 ole32 msi cabinet Virtdisk
-        uuid runtimeobject tdur_presence tdur_launcher_game_data tdur_launcher_shaders)
+        uuid runtimeobject shcore tdur_presence tdur_launcher_game_data tdur_launcher_shaders)
     tdur_compile_options(${name})
 endfunction()
 
@@ -207,7 +207,8 @@ if(BUILD_TESTING)
     target_link_libraries(launcher_disc_install_test PRIVATE tdur_launcher_core)
     tdur_compile_options(launcher_disc_install_test)
     add_test(NAME launcher_disc_install COMMAND launcher_disc_install_test)
-    set_tests_properties(launcher_disc_install PROPERTIES TIMEOUT 30)
+    # 0.06 s, but the first start of a fresh build was seen to take over 30 s.
+    set_tests_properties(launcher_disc_install PROPERTIES TIMEOUT 120)
 
     # The same installation on a real disc, by hand only.
     add_executable(tdur_disc_install_trial EXCLUDE_FROM_ALL

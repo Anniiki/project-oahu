@@ -114,6 +114,8 @@ Keeping progress does not move it to your regular game. A small uninstaller copy
 - If the game says "Could not write license data!", check that you have version 0.1.3 or later. If the message comes back, report it with a test report (section 7).
 - If the game is already running, close it before you try **Play** again.
 - If the launcher cannot find a location, check for 13 GB free on a local drive (the game copy itself uses about 8 GB). The preview needs a short folder path on a fixed drive, without spaces or accents. Leave your original game folder where it is.
+- If the game stays in a window with a title bar, or if its picture is cut, check that you have version 0.1.5 or later. If it comes back, send a test report (section 7): it says the scale of your screens and the window the game got.
+- If your Discord status does not appear, open Discord before the game and check **Preferences** > **Discord status**. It needs version 0.1.5 or later.
 - If Windows blocks the launcher, see section 1. If the launcher reports that Direct2D is unavailable, check your Windows display drivers.
 - If the game copy is damaged, follow section 4. Read any message below **Play** and write it down before trying again.
 

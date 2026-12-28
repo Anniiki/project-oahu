@@ -1,24 +1,22 @@
-# Project Oʻahu player preview 0.1.4
+# Project Oʻahu player preview 0.1.5
 
-## [Download Project Oʻahu 0.1.4 for Windows](https://github.com/Anniiki/project-oahu/releases/download/v0.1.4/ProjectOahu-0.1.4-windows.zip)
+## [Download Project Oʻahu 0.1.5 for Windows](https://github.com/Anniiki/project-oahu/releases/download/v0.1.5/ProjectOahu-0.1.5-windows.zip)
 
 **This ZIP is the only file you need.** The other files in the list below are for the launcher's automatic updates. If you already have the launcher, it updates itself when it opens.
 
+This version only fixes problems. A player who tried 0.1.4 reported the first two: thank you.
+
+### What is fixed
+
+- **The game fills the screen again.** With the direct renderer, the game could stay in a window with a title bar and a picture cut on the right and at the bottom, whatever display mode you chose. We could reproduce it with a picture larger than the desktop, which is what the old game sees when Windows enlarges texts and apps (125 %, 150 % and so on). The game now covers the whole screen in both full screen modes on our PC; we have not seen it yet on a Windows set above 100 %. In windowed mode, it opens a whole window in the middle of the screen, and that window stays where you move it.
+- **Discord status and the list of games played.** They never worked in any version we published: the launcher was waiting for a file that the game program never wrote. That was our mistake. It writes it now. The status is on by default: to turn it off, use **Preferences** > **Discord status**.
+- **The performance panel hides less of the menus.** In its full view, the **F9** panel becomes smaller at home, in the garage and on the map, and comes back in full on the road. It still covers the title of these menus, and it stays in full over the pause and the options opened on the road: press **F9** to change the view.
+- **A lighter installation.** The launcher no longer copies disc images and archives (ISO, 7z, ZIP and so on) that lie next to the game program. It also refuses to install inside a game folder before it creates anything there.
+- **A more useful test report.** It now also says the scale and position of each screen, the window and the display mode the game really got, and what the launcher did last, Discord included. It still leaves out names and folders, and nothing is sent by itself: you read it, then you choose to post it.
+
+New since 0.1.3? The [0.1.4 page](https://github.com/Anniiki/project-oahu/releases/tag/v0.1.4) lists the direct renderer, the installation from your own copy, the settings in the game and the seven languages.
+
 **The game must run from original 1.66 A files.** The original `TestDriveUnlimited.exe` is 16,797,696 bytes. Repacks and mod packs such as Platinum use a different file, even if the menu shows 1.66 A. If the launcher refuses your game, use **Gameplay** > **Install the game from my copy**: it can rebuild the original files from what you own.
-
-### What changes for you
-
-- **Many more frames per second, if your PC can use the direct renderer.** The launcher now tries our direct D3D12 renderer by itself. On our test PC, on the same road, without a frame cap, the game went from about 70 to about 300 frames per second. Only one PC with an AMD card has been tried, so yours will differ.
-- **It goes back by itself after a problem.** Before the game starts, the launcher checks your graphics card and driver. If the check fails, or if the game crashed, froze or lost the graphics card last time, it uses the usual renderer and says why. **Graphics** > **Direct D3D12 rendering (trial)** shows the reason and lets you choose **Automatic**, **On** or **Off**.
-- **The first start is longer, once.** The launcher prepares the direct renderer from your copy of the game. It took a little over a minute on our test PC. You can cancel: the game then starts with the usual renderer.
-- **Your copy of the game does not have to be perfect any more.** The installation page, also under **Gameplay** > **Install the game from my copy** until a game is prepared, starts from what you own: a PC disc, your own ISO file, or a game already installed, even one changed by a repack or a mod pack. It checks each of the 6,697 files against version 1.66 A (four of them by size only), keeps the right ones and leaves the others. If your copy is older or its program was changed, add the official 1.66A patch file you own: the launcher reads the original files in it and never runs it. If something is still missing, it tells you what, and you can resume with another copy. On a hard drive, this answer can take several minutes. Your own copy is never changed. Allow about 8 GB for the new folder, on top of the space listed under **Install**. The game still asks for your own product key. We tried it with two European discs, from February 2007 and 1.66 A, and with an installed game we had damaged on purpose. Discs from other regions have not been tried.
-- **Settings without leaving the game.** Press **F10**, or both sticks of the controller together, to open a page over the game: view distance, texture filtering, frame cap and performance panel. The change is immediate and the launcher keeps your choices. We tried it with a controller, not yet with the F10 key in a full game. To turn it off: **Graphics** > **In-game graphics settings (F10)**.
-- **The performance panel no longer covers the GPS.** The **F9** panel now stops above the map at every resolution. We checked its position on 16:9 screens only. It also appears in OBS game captures now, checked with the usual renderer. In its full view, it still hides the left part of the menus: press **F9** to change the view.
-- **The launcher speaks seven languages.** English, French, German, Portuguese, Spanish, Italian and Russian. The translations have not been reviewed by native speakers yet: tell us what sounds wrong.
-- **Trees, lights and roadside signs cost less.** With the direct renderer, three slow steps of the game were made lighter. On our test PC, the slowest frames on the road became shorter. The average frame rate stays about the same.
-- **A steadier game rhythm with a frame cap.** The game now restarts at almost exactly the same interval for each frame. The frame time graph is still not flat with a cap: on our test PC, about one frame in twenty is still late. The delay seems to come from the graphics card when it has little to do. We are still working on it.
-- **Smoother trees and fences.** **Graphics** > **Render scale** computes the picture at 125, 150 or 200 % and brings it back to your screen size. It works with the direct renderer only. On our test PC, 150 % on a 2560 x 1440 screen kept the same frame rate, because the graphics card had room to spare. On a slower card, stay at 100 %.
-- **Your game language is respected.** The language you choose in the launcher now applies to a profile that already exists. We checked the menus and the texts of a race in English on a French profile.
 
 ### Steering wheels: please read this first
 
@@ -30,21 +28,25 @@
 
 ### How we tested it
 
-Five sessions with the exact game files of this release, on one Windows 11 PC with an AMD card, on a test profile, with captures reviewed one by one:
+Four sessions with the exact game files of this release, on one Windows 11 PC with an AMD card and a 2560 x 1440 screen at 100 %, on a test profile, with captures reviewed one by one:
 
 - **Full tour with a simulated Xbox controller, usual renderer:** home, garage, car interior, road, radio, windows, map, GPS target, race start, driving, pause, options and QUIT, in English on a French profile.
-- **The same tour with the direct D3D12 renderer:** no visible difference in the picture. In the same race, the panel showed 63 to 75 frames per second with the usual renderer and 152 to 159 with the direct one, with a cap at 160.
-- **Simulated wheel with pedals and H-pattern shifter, direct renderer:** pulling away, stalling and restarting, reverse, unplugging and replugging. No gear change at speed was seen with this build.
+- **The same tour with the direct D3D12 renderer:** no visible difference in the picture. At the same point of the race, the panel showed 74 frames per second with the usual renderer and 156 with the direct one, with a cap at 160.
+- **Simulated wheel with pedals and H-pattern shifter, direct renderer:** pulling away, stalling and restarting, reverse, unplugging and replugging.
 - **OBS game capture, usual renderer:** right picture at home, on the road, on the map and after a race, with the performance panel.
-- **The settings page, direct renderer:** opened with both sticks, each setting changed and saved, car held still while the page is open even with the throttle pressed, normal driving after it closes.
 
-The game closed normally each time and the original saves were unchanged. In these sessions the direct renderer was turned on by us. The launcher's automatic choice, the installer for your own copy of the game and the render scale were tried with test builds of this version, not again with these exact files.
+The window was checked in three more sessions with trial builds of the same code, not again with these exact files: a 3840 x 2160 picture on the 2560 x 1440 screen without borders, which showed the fault before the fix and fills the screen now, exclusive full screen at 1920 x 1080, and a window of 1280 x 720. Each time, the window was measured at the start, at home and on the road. **We could not try a Windows scale above 100 % in a real game**: the placement was only tested by program, from 125 to 300 %.
 
-These are our own tests. No player has tried this build yet.
+The package was really installed from a game folder with an ISO file and an archive in it, then removed: every copied file was identical, and the source did not change. After that trial, only the test report of the launcher was changed. The first full installation took nine and a half minutes on a hard drive.
 
-### Still to be checked in game
+The game closed normally each time and the original saves were unchanged. These are our own tests. No player has tried this build yet.
 
-- The "Could not write license data!" fix, on a computer that showed the message.
+### Still to be checked
+
+- Any version of Windows 10. The game program needs a part of Windows that old versions of Windows 10 may not have: keep yours up to date.
+- The window on a computer with a Windows scale above 100 %, with several screens, or with HDR on.
+- The Discord status and the list of games played with a real Discord. Both halves were tested, each on its own.
+- The "Could not write license data!" fix of 0.1.3: one player could enter their key with 0.1.4. We are waiting for a second one.
 - Every real steering wheel, pedal set, shifter and force feedback.
 - The direct D3D12 renderer on NVIDIA and Intel cards, and switching windows while it runs.
 - Physical controllers and vibration with this exact build, and PlayStation controllers with their button prompts.
@@ -78,14 +80,15 @@ By default, the launcher checks for updates when it opens. It installs them auto
 ### Known issues
 
 - With the usual renderer, the game itself limits the frame rate on fast PCs. The performance panel (**F9**) says so.
-- The direct renderer has only been tried on one PC with an AMD card. If something looks wrong, set it to **Off** and send us a test report.
+- The direct renderer has been tried on two PCs, both with an AMD card. If something looks wrong, set it to **Off** and send us a test report.
+- One test report shows pauses of one to two and a half seconds during loading. We have not found the cause yet.
 - With a controller, **binding a key** in the options still shows a mouse icon.
 - With a frame cap and the direct renderer, some frames still arrive late, so the graph is not flat.
 - There is no confirmed general fix for traffic stutter.
 
 ### Report a problem
 
-Choose **Preferences** > **Create a test report** and attach the file. It holds your hardware, your options, your wheel setup, how your last games ended, the troubles of your last three games and a summary with one line per minute (frame rate, game mode, car). It leaves out names, folders and serial numbers. Read it before you post it. For stutter, press **Shift+F9** when it happens: the measure joins the report.
+Choose **Preferences** > **Create a test report** and attach the file. It holds your hardware, your screens and their scale, your options, your wheel setup, how your last games ended, the troubles of your last three games and a summary with one line per minute (frame rate, game mode, car). It also holds the last lines of the launcher's own log. It leaves out names, folders and serial numbers. Read it before you post it. For stutter, press **Shift+F9** when it happens: the measure joins the report.
 
 Keep crash files private. They can contain personal information.
 
@@ -93,9 +96,9 @@ Open a [project issue](https://github.com/Anniiki/project-oahu/issues).
 
 ### Files
 
-- `ProjectOahu-0.1.4-windows.zip` contains the launcher and mod.
+- `ProjectOahu-0.1.5-windows.zip` contains the launcher and mod.
 - Use `SHA256SUMS.txt` to check that your download matches the published files.
-- Matching public source: tag `v0.1.4`. This build also contains parts that are not in the public repository, such as the 64-bit trial, the controller and wheel layers in the game, the button icons, the code that places the performance panel in the game, the settings page in the game, the lighter steps for trees, lights and signs, the exact frame cap, the fix that keeps the graphics settings, the view distance, the program that copies the game, the brightness for the default renderer, and the fixes for RTSS and OBS.
+- Matching public source: tag `v0.1.5`. This build also contains parts that are not in the public repository, such as the 64-bit trial, the controller and wheel layers in the game, the button icons, the code that places the performance panel in the game, the settings page in the game, the code that places the game window, the record of the current game for Discord, the lighter steps for trees, lights and signs, the exact frame cap, the fix that keeps the graphics settings, the view distance, the program that copies the game, the brightness for the default renderer, and the fixes for RTSS and OBS.
 
 The download includes no game executable, original game archives, saves or product keys.
 

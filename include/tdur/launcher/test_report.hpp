@@ -27,6 +27,10 @@ inline constexpr std::size_t kReportedTrouble = 200;
 // The games before the last one, and the lines of each kind kept for them.
 inline constexpr std::size_t kReportedEarlier = 2;
 inline constexpr std::size_t kReportedEarlierLines = 60;
+// The window and the renderer of a game: the first lines, how it started.
+inline constexpr std::size_t kReportedDisplay = 40;
+// The last lines of the launcher's own log.
+inline constexpr std::size_t kReportedLauncher = 80;
 // A log past this size loses its middle: the file stays easy to post.
 inline constexpr std::size_t kReportedLogBytes = 6 * 1024 * 1024;
 
@@ -54,7 +58,13 @@ struct TestReport {
         std::vector<std::string> log;
     };
     std::vector<Earlier> earlier; // the latest one first
+    // What the launcher did lately (its Discord status, its updates).
+    std::vector<std::string> launcher;
 };
+
+// A line of the launcher's log as it may be posted: cut before any folder,
+// without the text sent to Discord. Empty when nothing is left of it.
+std::string shareable_launcher_line(std::string_view line);
 
 // One session, from its play-*.json report: result, code, end, exit code and
 // anomalies. Its message and its folders are left out. Empty when the text is

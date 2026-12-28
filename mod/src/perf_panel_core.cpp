@@ -237,6 +237,11 @@ View next_view(View view) noexcept {
                                   : View::hidden;
 }
 
+View drawn_view(View chosen, std::string_view place) noexcept {
+    return chosen == View::full && place.contains(" world=0") ? View::simple
+                                                              : chosen;
+}
+
 double panel_scale(std::uint32_t lines) noexcept {
     return std::clamp(std::floor(lines / 720.0 * 4) / 4, 0.5, 4.0);
 }

@@ -8,6 +8,7 @@
 #include "tdur/launcher/player.hpp"
 #include "tdur/launcher/renderer_status.hpp"
 #include "tdur/launcher/test_report.hpp"
+#include "tdur/launcher/updater.hpp"
 
 #include <windows.h>
 
@@ -80,6 +81,31 @@ void test_parts() {
            "measure: its figures");
     expect(!holds(measure, "Someone") && !holds(measure, "Bad"),
            "measure: neither folder nor control character");
+    const auto sent = shareable_launcher_line(
+        "2026-12-27T20:00:00Z presence: activity sent: {\"pid\":1}\n");
+    expect(holds(sent, "presence: activity sent") && !holds(sent, "pid"),
+           "launcher: the text sent to Discord is left out");
+    const auto moved = shareable_launcher_line(
+        "2026-12-27T20:00:00Z trial started, output D:\\Some One\\x y\r\n");
+    expect(holds(moved, "output [folder]") && !holds(moved, "One") &&
+               !holds(shareable_launcher_line("a C:/Some One/b"), "One"),
+           "launcher: no folder, even with spaces");
+    const auto refused = shareable_launcher_line(
+        "2026-12-27T20:00:00Z presence: Discord refused: "
+        "{\\\"data\\\":{\\\"code\\\":4000,\\\"message\\\":\\\"Some One\\\"}}");
+    expect(refused ==
+               "2026-12-27T20:00:00Z presence: Discord refused: code 4000",
+           "launcher: Discord's refusal keeps its number only");
+    expect(
+        shareable_launcher_line("Discord closed the connection: \\\"x\\\"") ==
+            "Discord closed the connection:",
+        "launcher: an answer without a number");
+    GameLogLine shown;
+    shown.text = "d3d12-direct-window-placed reason=created";
+    GameLogLine other;
+    other.text = "d3d12-direct-cadence frames=600";
+    expect(said_of_display(shown) && !said_of_display(other),
+           "log: the lines of the window");
     expect(shareable_measure("Something else\r\nGPU: 97%\r\n").empty(),
            "measure: another file is refused");
 }
@@ -243,6 +269,25 @@ void test_file() {
                                   kMeasure, error),
                "file: fixtures written");
     }
+    fs::create_directories(log_folder(root), code);
+    std::string said;
+    for (int i = 0; i < 200; ++i)
+        said += std::format("2026-12-27T20:00:00Z presence: line {}\n", i);
+    for (int i = 10; i < 60; ++i)
+        said += std::format("2026-12-27T20:00:{}Z presence: Discord not found; "
+                            "trying again later\n",
+                            i);
+    expect(
+        write_new_file(log_folder(root) / L"lanceur-20261227.log", said, error),
+        "launcher: fixture written");
+    const auto with_log = gather_test_report(root, "0.1.2", values, false);
+    expect(with_log.launcher.size() == kReportedLauncher &&
+               with_log.launcher.back() ==
+                   "2026-12-27T20:00:10Z presence: Discord not found; trying "
+                   "again later (x50)" &&
+               holds(with_log.launcher[kReportedLauncher - 2], "line 199") &&
+               holds(write_test_report(with_log), "== Launcher ==\r\n"),
+           "launcher: the last lines of its log");
     values.set("controls.glyphs", "xbox360");
     const auto wheel = root / L"etat" / L"volant.txt";
     fs::create_directories(wheel.parent_path(), code);

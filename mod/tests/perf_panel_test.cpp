@@ -96,6 +96,12 @@ void limits() {
               next_view(View::simple) == View::full &&
               next_view(View::full) == View::hidden,
           "views in turn");
+    check(drawn_view(View::full, "mode=23 world=0") == View::simple &&
+              drawn_view(View::full, "mode=17 world=1 car=TT") == View::full &&
+              drawn_view(View::full, "") == View::full &&
+              drawn_view(View::simple, "mode=23 world=0") == View::simple &&
+              drawn_view(View::hidden, "mode=23 world=0") == View::hidden,
+          "full view kept off the menus");
 }
 
 void sizes() {

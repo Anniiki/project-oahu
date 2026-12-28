@@ -118,6 +118,16 @@ bool folders_overlap(const fs::path& a, const fs::path& b) {
     return !a.empty() && !b.empty() && (inside(a, b) || inside(b, a));
 }
 
+bool below_game_folder(const fs::path& path) {
+    for (auto parent = path.parent_path(); parent != parent.root_path();
+         parent = parent.parent_path()) {
+        if (path_exists(parent / kGameProgramName) ||
+            path_exists(parent / L"Euro" / L"Bnk"))
+            return true;
+    }
+    return false;
+}
+
 std::vector<fs::path>
 game_folder_candidates(const std::optional<fs::path>& registered,
                        std::span<const wchar_t> drives) {

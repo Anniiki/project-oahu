@@ -575,6 +575,16 @@ DiscPage::Action DiscPage::input(Input button) {
                 choose_root(request.launcher);
             setup(request.destination.empty() ? 2 : 4);
         } else {
+            // Refused before the folder is made: nothing is left in a game
+            // folder. A disc or an ISO file overlaps nothing here.
+            if (below_game_folder(item.path) ||
+                folders_overlap(item.path, request.known_game) ||
+                (is_plain_directory(request.source) &&
+                 request.source != request.source.root_path() &&
+                 folders_overlap(item.path, request.source))) {
+                message = disc_reason(disc::Issue::overlap, locale);
+                return none;
+            }
             std::string error;
             if (item.create && !ensure_plain_directory(item.path, error)) {
                 message = disc_reason(disc::Issue::write, locale);

@@ -351,6 +351,46 @@ int main() {
         page.input(Input::back);
         check(page.items.size() == 4 && !page.items[2].create,
               "existing folder listed once");
+        // Inside the source, a known game or a game the launcher does not
+        // know yet: refused, and nothing is made.
+        for (const int where : {0, 1, 2}) {
+            DiscPage inner;
+            inner.open = true;
+            inner.view = DiscPage::View::destination;
+            if (where == 0)
+                inner.request.source = base;
+            else if (where == 1)
+                inner.request.known_game = base;
+            else
+                fs::create_directories(base / L"Euro" / L"Bnk");
+            inner.directory = base / L"child" / L"below";
+            inner.input(Input::back);
+            const auto refused = base / L"child" / L"TDU Oahu";
+            check(inner.items.size() == 3 && inner.items[2].path == refused,
+                  "offer below the game");
+            inner.input(Input::down);
+            inner.input(Input::activate);
+            check(inner.view == DiscPage::View::destination &&
+                      !inner.message.empty() &&
+                      inner.request.destination.empty() && !fs::exists(refused),
+                  "nothing made inside a game folder");
+        }
+        fs::remove_all(base / L"Euro");
+        // Beside the source and the known game: accepted.
+        DiscPage beside;
+        beside.open = true;
+        beside.view = DiscPage::View::destination;
+        beside.request.source = base / L"TDU";
+        beside.request.known_game = base / L"child" / L"TDU Oah";
+        fs::create_directories(beside.request.source);
+        beside.directory = base / L"child" / L"below";
+        beside.input(Input::back);
+        beside.input(Input::down);
+        beside.input(Input::activate);
+        check(beside.view == DiscPage::View::setup &&
+                  beside.request.destination == base / L"child" / L"TDU Oahu" &&
+                  fs::is_empty(beside.request.destination),
+              "folder beside a game accepted");
         std::error_code ignored;
         fs::remove_all(base, ignored);
     }

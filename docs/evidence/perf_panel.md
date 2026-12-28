@@ -65,6 +65,21 @@ scale 1 instead of 482, with the same letters, and the scale is rounded down.
 A test checks every height from 480 to 4320 lines. Other shapes of screen have
 not been measured in the game.
 
+Outside the world (`world=0` in the game state line) the full view would hide
+the left of the game's menus. The simple view is drawn there instead, and the
+full one comes back on the road. The player's choice is kept. In 81 minutes
+logged on 27 December 2026, driving (modes 1 and 5) had `world=1` in 48 minutes
+of 49; the other one was a loading.
+
+Seen in the game on 27 December 2026 (direct D3D12, 2560 x 1440), full view
+chosen: simple in the home, the garage and the preview of a race, full on the
+road and in the race, the GPS clear every time. The simple view still covers
+the title of these menus. The pause opened on the road keeps the full view: the
+world is loaded there, and that menu stands in the middle of the screen. The
+map and the options were not looked at in this trial; on 28 December, with
+the files of 0.1.5, the map showed the simple view and the options opened on
+the road the full one.
+
 ## Limits
 
 - Seen in the game on 24 December 2026 with the full view, on the usual

@@ -5,8 +5,11 @@
 #include "tdur/launcher/platform.hpp"
 #include "tdur/launcher/player.hpp"
 #include "tdur/launcher/renderer_status.hpp"
+#include "tdur/launcher/updater.hpp"
 
 #include <windows.h>
+
+#include <shellscalingapi.h>
 
 #include <algorithm>
 #include <array>
@@ -78,6 +81,25 @@ std::string windows_version() {
                        registry_text(key, L"DisplayVersion"), build, revision);
 }
 
+// The scale Windows applies to a screen, the reason for a window the game
+// places wrongly; and where the main screen is not at its left or its top.
+std::string screen_scale(const DEVMODEW& mode) {
+    const POINT inside{mode.dmPosition.x + 1, mode.dmPosition.y + 1};
+    const HMONITOR monitor = MonitorFromPoint(inside, MONITOR_DEFAULTTONULL);
+    UINT x = 0;
+    UINT y = 0;
+    if (monitor == nullptr ||
+        FAILED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &x, &y)) || x == 0)
+        return ", scale unknown";
+    auto out = std::format(", scale {}%", MulDiv(static_cast<int>(x), 100, 96));
+    if (mode.dmPosition.x != 0 || mode.dmPosition.y != 0)
+        out += std::format(", at {},{}", mode.dmPosition.x, mode.dmPosition.y);
+    if (mode.dmDisplayOrientation == DMDO_90 ||
+        mode.dmDisplayOrientation == DMDO_270)
+        out += ", upright";
+    return out;
+}
+
 void add_screens_and_cards(std::vector<TestReport::Fact>& facts) {
     std::set<std::string> cards;
     for (DWORD index = 0; index < 64; ++index) {
@@ -109,8 +131,9 @@ void add_screens_and_cards(std::vector<TestReport::Fact>& facts) {
                 {(device.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0
                      ? "Main screen"
                      : "Other screen",
-                 std::format("{}x{}, {} Hz", mode.dmPelsWidth,
-                             mode.dmPelsHeight, mode.dmDisplayFrequency)});
+                 std::format("{}x{}, {} Hz{}", mode.dmPelsWidth,
+                             mode.dmPelsHeight, mode.dmDisplayFrequency,
+                             screen_scale(mode))});
     }
 }
 
@@ -296,8 +319,12 @@ GameLog game_trouble(const fs::path& root, const PlayedSession& game,
     std::size_t problems = 0;
     std::size_t minutes = 0;
     std::size_t wheel = 0;
+    std::size_t display = static_cast<std::size_t>(
+        std::ranges::count_if(log->lines, said_of_display));
     for (auto line = log->lines.rbegin(); line != log->lines.rend(); ++line)
-        if (line->problem          ? problems++ < limit
+        if (said_of_display(*line)
+                ? display-- <= kReportedDisplay || line->problem
+            : line->problem        ? problems++ < limit
             : played_minute(*line) ? minutes++ < limit
                                    : said_of_wheel(*line) && wheel++ < limit)
             trouble.lines.push_back(*line);
@@ -376,6 +403,11 @@ std::string write_test_report(const TestReport& report) {
         for (const auto& line : report.log)
             out += line + "\r\n";
     }
+    if (!report.launcher.empty()) {
+        section(out, "Launcher");
+        for (const auto& line : report.launcher)
+            out += line + "\r\n";
+    }
     for (const auto& one : report.earlier) {
         section(out, "Earlier game");
         out += one.game + "\r\n";
@@ -408,6 +440,73 @@ std::vector<TestReport::Fact> read_computer() {
     if (facts.size() == before)
         facts.push_back({"Controller", "none connected now"});
     return facts;
+}
+
+namespace {
+
+// Discord's answer holds quotes escaped with "\\", which look like a folder,
+// and may repeat the texts it was sent: only its error number is kept.
+std::string discord_refusal(std::string_view line, std::string_view said,
+                            std::size_t at) {
+    std::string out(line.substr(0, at + said.size()));
+    const auto answer = line.substr(at + said.size());
+    const auto key = answer.find("code");
+    if (key == std::string_view::npos)
+        return out;
+    const auto first = answer.find_first_not_of("\\\": ", key + 4);
+    if (first == std::string_view::npos)
+        return out;
+    auto last = first;
+    while (last < answer.size() && last - first < 10 && answer[last] >= '0' &&
+           answer[last] <= '9')
+        ++last;
+    if (last > first)
+        out += " code " + std::string(answer.substr(first, last - first));
+    return out;
+}
+
+// What a line says, without the time it starts with.
+std::string_view without_time(std::string_view line) {
+    const auto space = line.find(' ');
+    return space == 20 && line[19] == 'Z' ? line.substr(21) : line;
+}
+
+} // namespace
+
+std::string shareable_launcher_line(std::string_view line) {
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
+        line.remove_suffix(1);
+    // The payload holds the texts shown to the player's friends.
+    if (const auto sent = line.find("activity sent:");
+        sent != std::string_view::npos)
+        line = line.substr(0, sent + 13);
+    std::string refusal;
+    for (const std::string_view said :
+         {"Discord refused:", "Discord closed the connection:"})
+        if (const auto at = line.find(said);
+            refusal.empty() && at != std::string_view::npos)
+            refusal = discord_refusal(line, said, at);
+    if (!refusal.empty())
+        line = refusal;
+    // A folder has no sure end: all that follows is left out with it.
+    std::size_t cut = line.size();
+    for (const std::string_view mark : {"\\", ":/", "//"})
+        cut = std::min(cut, line.find(mark));
+    std::string out;
+    if (cut < line.size()) {
+        const auto start = line.rfind(' ', cut);
+        out = std::string(
+            line.substr(0, start == std::string_view::npos ? 0 : start));
+        out += " [folder]";
+    } else {
+        out = std::string(line);
+    }
+    if (out.size() > 300)
+        out.resize(300);
+    for (char& c : out)
+        if (c < 32 || c > 126)
+            c = '?';
+    return out;
 }
 
 std::string game_log_missing(std::string_view error) {
@@ -448,6 +547,35 @@ TestReport gather_test_report(const fs::path& root, std::string version,
              game_trouble(root, games[i], kReportedEarlierLines).lines)
             one.log.push_back(game_log_text(line));
         report.earlier.push_back(std::move(one));
+    }
+    // The launcher writes one log a day.
+    for (const auto& file : files_of(log_folder(root), L"lanceur-", L".log")) {
+        if (!read_small_file(file.path, 4 * 1024 * 1024, text, error))
+            continue;
+        std::string_view rest = text;
+        // Discord closed says the same every 30 seconds: one line, first time.
+        std::vector<std::pair<std::string, std::size_t>> said;
+        while (!rest.empty()) {
+            const auto end = rest.find('\n');
+            if (auto line = shareable_launcher_line(rest.substr(0, end));
+                !line.empty()) {
+                if (!said.empty() &&
+                    without_time(said.back().first) == without_time(line))
+                    ++said.back().second;
+                else
+                    said.emplace_back(std::move(line), 1);
+            }
+            rest = end == std::string_view::npos ? std::string_view()
+                                                 : rest.substr(end + 1);
+        }
+        std::vector<std::string> lines;
+        for (auto& [line, times] : said)
+            lines.push_back(times > 1 ? std::format("{} (x{})", line, times)
+                                      : std::move(line));
+        const auto kept = std::min(lines.size(), kReportedLauncher);
+        report.launcher.assign(lines.end() - static_cast<std::ptrdiff_t>(kept),
+                               lines.end());
+        break;
     }
     // Written by the mod's performance panel (perf_panel_host).
     for (const auto& file :

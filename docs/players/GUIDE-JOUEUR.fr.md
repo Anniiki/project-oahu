@@ -114,6 +114,8 @@ Garder votre progression ne la transfère pas vers le jeu d’origine. Une petit
 - Si le jeu affiche « Could not write license data! », vérifiez que vous avez la version 0.1.3 ou une plus récente. Si le message revient, signalez-le avec un rapport de test (section 7).
 - Si une partie est déjà en cours, fermez le jeu avant de choisir de nouveau **Jouer**.
 - Si le lanceur ne trouve aucun emplacement, vérifiez que vous avez 13 Go libres sur un disque local (la copie du jeu en occupe environ 8). La préversion demande un chemin court sur un disque fixe, sans espace ni accent. Laissez votre dossier de jeu d’origine en place.
+- Si le jeu reste dans une fenêtre avec une barre de titre, ou si son image est coupée, vérifiez que vous avez la version 0.1.5 ou une plus récente. Si cela revient, envoyez un rapport de test (section 7) : il dit l’échelle de vos écrans et la fenêtre obtenue par le jeu.
+- Si votre statut Discord n’apparaît pas, ouvrez Discord avant le jeu et regardez **Préférences** > **Statut Discord**. Il faut la version 0.1.5 ou une plus récente.
 - Si Windows bloque le lanceur, consultez la section 1. Si Direct2D est indisponible, vérifiez les pilotes d’affichage de Windows.
 - Si la copie est abîmée, suivez la section 4. Notez le message éventuel sous **Jouer** avant de réessayer.
 

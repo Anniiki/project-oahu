@@ -897,13 +897,23 @@ void JunctionTarget() {
 // A file whose access list grants only READ_CONTROL, SYNCHRONIZE and
 // FILE_READ_ATTRIBUTES, in a folder of the test: its deletion asks only for
 // DELETE (granted through FILE_DELETE_CHILD on the folder) and
-// FILE_READ_ATTRIBUTES, never for reading or changing attributes.
+// FILE_READ_ATTRIBUTES, never for reading or changing attributes. The folder
+// gets full rights here: some disks give their users no FILE_DELETE_CHILD.
 void RestrictedFile() {
     const auto top = Join(root, L"acl");
     const auto file = Join(top, L"locked.txt");
     PSECURITY_DESCRIPTOR descriptor = nullptr;
+    const bool opened =
+        MakeDir(top) &&
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;FA;;;WD)", SDDL_REVISION_1, &descriptor, nullptr) &&
+        SetFileSecurityW(top.c_str(), DACL_SECURITY_INFORMATION, descriptor);
+    if (descriptor != nullptr) {
+        LocalFree(descriptor);
+        descriptor = nullptr;
+    }
     const bool made =
-        MakeDir(top) && MakeFile(file, "locked") &&
+        opened && MakeFile(file, "locked") &&
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             L"D:P(A;;0x00120080;;;WD)", SDDL_REVISION_1, &descriptor,
             nullptr) &&

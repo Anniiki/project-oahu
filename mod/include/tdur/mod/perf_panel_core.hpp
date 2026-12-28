@@ -117,6 +117,10 @@ struct FaceSize {
 
 enum class View { hidden, simple, full };
 [[nodiscard]] View next_view(View view) noexcept;
+// View really drawn: outside the world the full panel would hide the left of
+// the game's menus, so the simple one is drawn. `place`: the game state line
+// ("mode=23 world=0"); unknown, the chosen view stays.
+[[nodiscard]] View drawn_view(View chosen, std::string_view place) noexcept;
 
 struct Content {
     FrameFigures frames;

@@ -48,6 +48,8 @@ GameLog parse_game_log(std::string_view text);
 bool played_minute(const GameLogLine& line);
 // What the mod says of the player's wheel: read, lost, refused, its forces.
 bool said_of_wheel(const GameLogLine& line);
+// The window, the screen and the renderer, as this game got them.
+bool said_of_display(const GameLogLine& line);
 // "  1:02:03.456  event ..." and, repeated, " (x12)".
 std::string game_log_text(const GameLogLine& line);
 

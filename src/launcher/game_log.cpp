@@ -202,11 +202,14 @@ GameLog parse_game_log(std::string_view text) {
         std::size_t problems = 0;
         std::size_t minutes = 0;
         std::size_t wheel = 0;
+        std::size_t display = 0;
         for (auto line = from; line != to; ++line) {
             // Each its own limit: a loose cable never hides the trouble.
             if (line->problem ? problems++ < kGameLogTrouble
                 : played_minute(*line)
                     ? minutes++ < kGameLogTrouble
+                : said_of_display(*line)
+                    ? display++ < kGameLogTrouble
                     : said_of_wheel(*line) && wheel++ < kGameLogTrouble)
                 kept.push_back(std::move(*line));
             else
@@ -228,6 +231,17 @@ bool played_minute(const GameLogLine& line) {
 bool said_of_wheel(const GameLogLine& line) {
     return line.text.starts_with("wheel-drive-") ||
            line.text.starts_with("wheel-force");
+}
+
+bool said_of_display(const GameLogLine& line) {
+    for (const std::string_view event :
+         {"process-real-pixels", "d3d12-direct-window-", "d3d12-direct-created",
+          "d3d12-direct-refusal", "display-modes-and-cap",
+          "display-requested-parameters", "display-borderless-",
+          "game-state-started"})
+        if (line.text.starts_with(event))
+            return true;
+    return false;
 }
 
 std::string game_log_text(const GameLogLine& line) {

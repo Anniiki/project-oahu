@@ -890,14 +890,9 @@ class WindowsPort final : public Port {
                     folders_overlap(destination_, r.source);
         if (d.system || d.overlap)
             return d;
-        for (auto parent = path.parent_path(); parent != parent.root_path();
-             parent = parent.parent_path()) {
-            if (path_exists(parent / kGameProgramName) ||
-                path_exists(parent / L"Euro" / L"Bnk")) {
-                d.overlap = true;
-                return d;
-            }
-        }
+        d.overlap = below_game_folder(path);
+        if (d.overlap)
+            return d;
         ULARGE_INTEGER available{};
         if (GetDiskFreeSpaceExW(path.c_str(), &available, nullptr, nullptr))
             d.available = available.QuadPart;
