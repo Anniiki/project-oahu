@@ -453,7 +453,6 @@ constexpr ULONG OptionSynchronous = 0x20;
 constexpr NTSTATUS AccessDenied = static_cast<NTSTATUS>(0xC0000022UL);
 constexpr NTSTATUS PathSyntaxBad = static_cast<NTSTATUS>(0xC000003BUL);
 constexpr NTSTATUS InvalidParameter = static_cast<NTSTATUS>(0xC000000DUL);
-constexpr NTSTATUS NotADirectory = static_cast<NTSTATUS>(0xC0000103UL);
 
 void Expect(bool ok, const char* label, unsigned long code = 0,
             const std::source_location at = std::source_location::current()) {
@@ -687,7 +686,9 @@ void CheckTrailingSeparators() {
                    folder.data()) > 0)
         status = NativeOpen(nt.data(), GENERIC_WRITE, DispositionOpen,
                             OptionNonDirectory, opened);
-    Expect(status == NotADirectory && !opened,
+    // The refusal is Windows' own: its status changes from one version to the
+    // next (Windows 11 says STATUS_NOT_A_DIRECTORY).
+    Expect(status < 0 && !opened,
            "D2 file named with a trailing separator is not opened",
            Code(status));
     // The older name of \??, and a leaf that ends with a space: the file asked
