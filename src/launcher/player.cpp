@@ -172,6 +172,47 @@ std::optional<PlayerReport> read_player_report(std::string_view text,
             report.applied = std::move(applied);
         }
     }
+    if (report.command == "play" && details &&
+        details->kind == json::Value::Kind::object) {
+        auto flag = [&](std::string_view key) -> std::optional<bool> {
+            const auto* value = json::find(*details, key);
+            return value ? json::as_bool(*value) : std::nullopt;
+        };
+        auto number =
+            [&](std::string_view key) -> std::optional<std::uint64_t> {
+            const auto* value = json::find(*details, key);
+            return value ? json::as_unsigned(*value) : std::nullopt;
+        };
+        report.play_ms = number("play_ms");
+        report.presented = flag("presented");
+        const auto end = text_member(*details, "end_reason");
+        const auto status = number("exit_code");
+        const auto diagnose = [&](std::string_view code_name,
+                                  std::string_view reason) {
+            report.diagnostic = code_name;
+            report.explanation = reason;
+        };
+        if (end == "crash-dumped" || end == "crash-not-dumped")
+            report.dump = end == "crash-dumped";
+        if (status == 0xc0000142u)
+            diagnose("D2", "dll-initialization");
+        else if (status == 0xc000007bu)
+            diagnose("D2B", "invalid-image");
+        else if (status == 0xc0000135u)
+            diagnose("D4", "missing-dependency");
+        else if (report.code == "dll-refused")
+            diagnose("D2R", "library-refused");
+        else if (end == "closed-during-hang" || end == "hang-stopped")
+            diagnose("D3H", "game-hung");
+        else if (report.dump.has_value() || end == "abnormal-exit-no-signal")
+            diagnose("D3", "game-crashed");
+        else if (report.result != "alarm" && end == "exit" &&
+                 flag("game_resumed") == true && status == 1 &&
+                 flag("close_requested") != true && flag("user_quit") != true &&
+                 report.presented == false && report.play_ms.value_or(0) > 0 &&
+                 *report.play_ms <= 15000)
+            diagnose("D1", "possible-original-startup");
+    }
     return report;
 }
 
@@ -199,6 +240,7 @@ PlayerCheck check_player(const fs::path& root, const fs::path& version_folder,
     const fs::path program = version_folder / widen(kPlayerFileName);
     if (!is_plain_file(program)) {
         out.reason = "player-missing";
+        out.message = "missing file: tdur_player.exe";
         return out;
     }
     std::string error;
@@ -239,7 +281,7 @@ PlayerCheck check_player(const fs::path& root, const fs::path& version_folder,
     }
     close_child(*child);
     std::string text;
-    const bool read = read_small_file(report, 64 * 1024, text, error);
+    const bool read = read_small_file(report, 64 * 1024, text, error, 20);
     DeleteFileW(report.c_str());
     if (!read) {
         out.reason = "player-no-report";
@@ -270,11 +312,20 @@ PlayerCheck check_player(const fs::path& root, const fs::path& version_folder,
     return out;
 }
 
+bool expects_live_session(const OptionValues& values,
+                          const Capabilities& capabilities) {
+    for (const auto& option :
+         resolve_for(Target::retail_166a, values, capabilities))
+        if (option.id == "gameplay.native" && option.value == "on")
+            return false;
+    return true;
+}
+
 OptionValues read_option_values(const fs::path& root) {
     std::string text;
     std::string ignored;
     if (!read_small_file(root / L"etat" / L"options.json", 64 * 1024, text,
-                         ignored))
+                         ignored, 20))
         return {};
     std::string unreadable;
     auto stored = OptionValues::read(text, unreadable);
@@ -450,7 +501,7 @@ LaunchSettled settle_launched_options(const fs::path& root, Target target,
         return LaunchSettled::dropped;
     };
     std::string text;
-    if (!read_small_file(held, 64 * 1024, text, error)) {
+    if (!read_small_file(held, 64 * 1024, text, error, 20)) {
         error = "held options of the last session unreadable: " + error;
         return drop();
     }
@@ -466,7 +517,8 @@ LaunchSettled settle_launched_options(const fs::path& root, Target target,
     std::string report_text;
     std::string ignored;
     if (!is_plain_file(report) ||
-        !read_small_file(report, 64 * 1024, report_text, ignored)) {
+        !read_small_file(report, 64 * 1024, report_text, ignored,
+                         player_ended ? 20u : 0u)) {
         // The player writes its report once it checked the original saves,
         // after the game closed: without knowing it ended, wait for it.
         if (!player_ended || session_running(root))
@@ -509,7 +561,7 @@ PlayStart start_play(const fs::path& root, const fs::path& version_folder,
     PlayStart out;
     const fs::path program = version_folder / widen(kPlayerFileName);
     if (!is_plain_file(program)) {
-        out.error = "player-missing";
+        out.error = "missing file: tdur_player.exe";
         return out;
     }
     if (!prepare_report_folder(root, out.error))
@@ -527,7 +579,7 @@ PlayStart start_play(const fs::path& root, const fs::path& version_folder,
 PlayerReport finish_session(const fs::path& report) {
     std::string text;
     std::string error;
-    if (read_small_file(report, 64 * 1024, text, error)) {
+    if (read_small_file(report, 64 * 1024, text, error, 20)) {
         if (auto read = read_player_report(text, error);
             read && read->command == "play")
             return *read;
@@ -591,7 +643,7 @@ PlayerReport prepare_game(const fs::path& root, const fs::path& version_folder,
     }
     close_child(*child);
     std::string text;
-    const bool read = read_small_file(report, 64 * 1024, text, error);
+    const bool read = read_small_file(report, 64 * 1024, text, error, 20);
     DeleteFileW(report.c_str());
     if (read) {
         if (auto parsed = read_player_report(text, error);
@@ -643,7 +695,7 @@ PlayerReport uninstall_player(const fs::path& root,
     }
     close_child(*child);
     std::string text;
-    const bool read = read_small_file(report, 64 * 1024, text, error);
+    const bool read = read_small_file(report, 64 * 1024, text, error, 20);
     DeleteFileW(report.c_str());
     if (read) {
         if (auto parsed = read_player_report(text, error);
@@ -673,6 +725,16 @@ std::optional<PlayerReport> last_session(const fs::path& root) {
     return std::nullopt;
 }
 
+bool session_process_name(std::wstring_view name) {
+    for (const std::wstring_view expected :
+         {L"TestDriveUnlimited.exe", L"tdur_observe_launch.exe",
+          L"tdur_drive_world.exe"})
+        if (name.size() == expected.size() &&
+            starts_with_ignoring_case(name, expected))
+            return true;
+    return false;
+}
+
 bool session_running(const fs::path& root) {
     const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE)
@@ -683,13 +745,7 @@ bool session_running(const fs::path& root) {
     bool found = false;
     for (BOOL more = Process32FirstW(snapshot, &entry); more && !found;
          more = Process32NextW(snapshot, &entry)) {
-        const std::wstring_view name(entry.szExeFile);
-        if (CompareStringOrdinal(name.data(), static_cast<int>(name.size()),
-                                 L"TestDriveUnlimited.exe", -1,
-                                 TRUE) != CSTR_EQUAL &&
-            CompareStringOrdinal(name.data(), static_cast<int>(name.size()),
-                                 L"tdur_observe_launch.exe", -1,
-                                 TRUE) != CSTR_EQUAL)
+        if (!session_process_name(entry.szExeFile))
             continue;
         const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
                                            FALSE, entry.th32ProcessID);

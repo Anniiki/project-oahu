@@ -189,6 +189,76 @@ RootRefusal check_install_root(const RootCandidate& candidate,
 
 RootCandidate root_facts(const fs::path& path) { return facts_of(path); }
 
+// No pointer, no published version, no executable. A staged fragment
+// never becomes a source of bytes for the next attempt.
+static bool known_progress(const fs::path& player) {
+    std::string mark, error;
+    if (!is_plain_directory(player))
+        return false;
+    return (read_small_file(player / L".oahu-kept", 64, mark, error) &&
+            mark == "Project Oahu progress v1") ||
+           (is_plain_file(player / L"origine.inventaire") &&
+            is_plain_directory(player / L"documents"));
+}
+bool interrupted_setup(const fs::path& path) {
+    std::string mark, error;
+    bool shared = true;
+    if (!is_plain_directory(path) || !is_plain_directory(path / L"etat") ||
+        !others_may_write(path, shared, error) || shared ||
+        !read_small_file(path / L"etat/.oahu-installing", 64, mark, error) ||
+        mark != "Project Oahu setup v1")
+        return false;
+    std::vector<TreeEntry> entries;
+    if (!list_tree(path, entries, error))
+        return false;
+    for (const auto& item : entries) {
+        if (item.reparse_point)
+            return false;
+        if (item.path == "joueur" && item.directory &&
+            known_progress(path / L"joueur"))
+            continue;
+        if (item.path.starts_with("joueur/"))
+            continue; // list_tree also visits its parent, and checks every
+                      // link.
+        if (item.directory &&
+            (item.path == "etat" || item.path == "programme" ||
+             item.path == "etat/attente" || item.path == "etat/journaux"))
+            continue;
+        if (item.path == "etat/.oahu-installing" ||
+            item.path.starts_with("etat/attente/") ||
+            item.path.starts_with("etat/journaux/"))
+            continue;
+        return false;
+    }
+    return true;
+}
+
+bool kept_progress_only(const fs::path& path) {
+    std::string error;
+    bool shared = true;
+    return is_plain_directory(path) && others_may_write(path, shared, error) &&
+           !shared && only_progress_remains(path);
+}
+
+bool only_progress_remains(const fs::path& path) {
+    std::string error;
+    const auto player = path / L"joueur";
+    if (!is_plain_directory(path) || !is_plain_directory(player))
+        return false;
+    std::error_code ec;
+    for (fs::directory_iterator it(path, ec), end; !ec && it != end;
+         it.increment(ec))
+        if (it->path() != player)
+            return false;
+    std::vector<TreeEntry> entries;
+    if (ec || !list_tree(player, entries, error))
+        return false;
+    for (const auto& item : entries)
+        if (item.reparse_point)
+            return false;
+    return known_progress(player);
+}
+
 RootRefusal check_new_root(const RootCandidate& candidate, const fs::path& game,
                            const fs::path& documents,
                            std::uint64_t required_bytes) {
@@ -196,7 +266,9 @@ RootRefusal check_new_root(const RootCandidate& candidate, const fs::path& game,
     if (refusal != RootRefusal::none)
         return refusal;
     const auto& path = candidate.path;
-    if (path_exists(path) || !is_plain_directory(path.parent_path()))
+    if ((path_exists(path) && !kept_progress_only(path) &&
+         !interrupted_setup(path)) ||
+        !is_plain_directory(path.parent_path()))
         return RootRefusal::occupied;
     const auto full = long_form(path);
     for (const auto* id : {&FOLDERID_Windows, &FOLDERID_ProgramFiles,
@@ -247,6 +319,19 @@ existing_installation(std::span<const RootCandidate> candidates) {
         if (is_plain_directory(candidate.path / L"etat") &&
             plain_file(candidate.path / L"etat" / L"courant.json"))
             return ExistingRoot{candidate.path, false};
+    }
+    for (const auto& candidate : candidates) {
+        if (!is_plain_directory(candidate.path / L"etat") ||
+            !is_plain_directory(candidate.path / L"programme"))
+            continue;
+        std::error_code ec;
+        for (fs::directory_iterator it(candidate.path / L"programme", ec), end;
+             !ec && it != end; it.increment(ec)) {
+            if (is_plain_directory(it->path()) &&
+                plain_file(it->path() / L".oahu-version") &&
+                plain_file(it->path() / L"oahu-release.json"))
+                return ExistingRoot{candidate.path, false};
+        }
     }
     for (const auto& candidate : candidates) {
         if (plain_file(candidate.path / L"installation.json"))

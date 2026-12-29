@@ -141,6 +141,93 @@ std::optional<Sha256> program_sha256(std::span<const std::uint32_t> tokens) {
 
 // Device ---------------------------------------------------------------------
 
+namespace {
+const char* operation_name(D3D12_AUTO_BREADCRUMB_OP op) {
+    switch (op) {
+    case D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED:
+        return "draw";
+    case D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED:
+        return "draw-indexed";
+    case D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION:
+        return "copy-buffer";
+    case D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION:
+        return "copy-texture";
+    case D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE:
+        return "copy-resource";
+    case D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCE:
+        return "resolve";
+    case D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW:
+        return "clear-colour";
+    case D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW:
+        return "clear-depth";
+    case D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER:
+        return "barrier";
+    case D3D12_AUTO_BREADCRUMB_OP_PRESENT:
+        return "present";
+    case D3D12_AUTO_BREADCRUMB_OP_RESOLVEQUERYDATA:
+        return "resolve-query";
+    default:
+        return nullptr;
+    }
+}
+std::string operation_text(D3D12_AUTO_BREADCRUMB_OP op) {
+    const char* name = operation_name(op);
+    return name ? name : std::format("op{}", static_cast<int>(op));
+}
+} // namespace
+
+std::vector<std::string> CoreDevice::removal_report() const {
+    std::vector<std::string> out;
+    ComPtr<ID3D12DeviceRemovedExtendedData> data;
+    if (!device_ || FAILED(device_.As(&data)))
+        return out;
+    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT lists{};
+    if (SUCCEEDED(data->GetAutoBreadcrumbsOutput(&lists))) {
+        unsigned index = 0;
+        for (const auto* node = lists.pHeadAutoBreadcrumbNode;
+             node && index < 64 && out.size() < 8;
+             node = node->pNext, ++index) {
+            if (!node->pLastBreadcrumbValue || !node->pCommandHistory)
+                continue;
+            const UINT done = *node->pLastBreadcrumbValue;
+            const UINT all = node->BreadcrumbCount;
+            // Not started, or finished: nothing to blame there.
+            if (done >= all || done == 0)
+                continue;
+            std::string line =
+                std::format("list={} done={}/{} last=", index, done, all);
+            for (UINT i = done > 6 ? done - 6 : 0; i < done; ++i)
+                line += operation_text(node->pCommandHistory[i]) + ",";
+            line += " next=";
+            for (UINT i = done; i < std::min(all, done + 4); ++i)
+                line += operation_text(node->pCommandHistory[i]) + ",";
+            out.push_back(std::move(line));
+        }
+        if (out.empty())
+            out.push_back(std::format("lists={} unfinished=0", index));
+    }
+    D3D12_DRED_PAGE_FAULT_OUTPUT fault{};
+    if (SUCCEEDED(data->GetPageFaultAllocationOutput(&fault)) &&
+        fault.PageFaultVA != 0) {
+        const auto count = [](const D3D12_DRED_ALLOCATION_NODE* node) {
+            unsigned n = 0;
+            for (; node && n < 1000; node = node->pNext)
+                ++n;
+            return n;
+        };
+        const auto kind = [](const D3D12_DRED_ALLOCATION_NODE* node) {
+            return node ? static_cast<int>(node->AllocationType) : -1;
+        };
+        out.push_back(std::format(
+            "page-fault=0x{:X} live={} type={} freed={} type={}",
+            fault.PageFaultVA, count(fault.pHeadExistingAllocationNode),
+            kind(fault.pHeadExistingAllocationNode),
+            count(fault.pHeadRecentFreedAllocationNode),
+            kind(fault.pHeadRecentFreedAllocationNode)));
+    }
+    return out;
+}
+
 CoreResult<std::unique_ptr<CoreDevice>>
 CoreDevice::create(const DeviceOptions& options) {
     std::unique_ptr<CoreDevice> core(new CoreDevice());
@@ -150,6 +237,13 @@ CoreDevice::create(const DeviceOptions& options) {
         if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) {
             debug->EnableDebugLayer();
             factory_flags |= DXGI_CREATE_FACTORY_DEBUG;
+        }
+    }
+    if (options.post_mortem) {
+        ComPtr<ID3D12DeviceRemovedExtendedDataSettings> kept;
+        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&kept)))) {
+            kept->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            kept->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
         }
     }
     HRESULT hr =

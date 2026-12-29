@@ -16,7 +16,7 @@
 //       changed since the last launch that ended normally: with a profile
 //       already made, the player applies these only. Its report then names,
 //       in details.applied, the options the mod really applied. Once the
-//       game runs, it writes its live record of the session for the
+//       original game runs, it writes its live record of the session for the
 //       launcher's Discord status, etat\en-cours\<name of the report file>
 //       (read_live_session, presence_session.hpp), and starts the mod with
 //       TDUR_GAME_STATE=1 so that the mode and the car are published.
@@ -69,6 +69,11 @@ struct PlayerReport {
     // really applied during the session (details.applied).
     std::optional<std::vector<std::string>> applied;
     std::string renderer;
+    std::string diagnostic;
+    std::string explanation;
+    std::optional<std::uint64_t> play_ms;
+    std::optional<bool> presented;
+    std::optional<bool> dump;
 };
 
 // A session that ended normally: result ok with the code played, or, in
@@ -106,6 +111,10 @@ PlayerCheck check_player(const std::filesystem::path& root,
 // The player's values (etat\options.json), the defaults when they cannot be
 // read.
 OptionValues read_option_values(const std::filesystem::path& root);
+// The native client has neither a mod nor a live record. Decide once
+// from the options actually eligible at launch, not later UI changes.
+bool expects_live_session(const OptionValues& values,
+                          const Capabilities& capabilities);
 // The options file of a session, etat\options-<target>.json: the enabled
 // options of the target, from the values and the capabilities.
 std::optional<std::filesystem::path>
@@ -200,8 +209,8 @@ PlayerReport uninstall_player(const std::filesystem::path& root,
 void prune_session_reports(const std::filesystem::path& root, std::size_t keep);
 std::optional<PlayerReport> last_session(const std::filesystem::path& root);
 
-// A game session of this installation: the game or the session launcher of
-// the player mode running from inside the root.
+// Match only the basename. A session must also belong to this root.
+bool session_process_name(std::wstring_view name);
 bool session_running(const std::filesystem::path& root);
 
 } // namespace tdur::launcher

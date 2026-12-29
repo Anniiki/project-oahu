@@ -104,6 +104,42 @@ struct FrameParts {
     double cap{}, dxgi{}, latency{}, capture{}, resource{}, pipeline{};
     double begin{}, flush{};
 };
+// Ticks since device creation. Samples are taken at consecutive DXGI entries.
+struct StallTotals {
+    std::int64_t fence{}, texture{}, buffer{}, idle{};
+};
+struct ProducerSpan {
+    std::int64_t game{}, drain{}, cap{};
+};
+class LongFrames {
+  public:
+    // Lines for ten minutes of play, then again; never more than `total`.
+    static constexpr unsigned limit = 16;
+    static constexpr unsigned total = 128;
+    static constexpr double period_us = 600e6;
+    [[nodiscard]] std::string sample(double interval_us, double us_per_tick,
+                                     const FrameParts& parts, StallTotals now,
+                                     ProducerSpan producer, bool threaded);
+    // Shorter ones, felt on the road: once a minute, how many passed 40 ms
+    // and the longest of them, in the same fields. Empty until then, and
+    // after a minute without any. To be asked for after each `sample`.
+    static constexpr double hitch_us = 40e3;
+    static constexpr double minute_us = 60e6;
+    [[nodiscard]] std::string minute();
+    bool every_hitch = false; // for a trial: each one at once
+
+  private:
+    std::string hitch_;  // the longest of the minute
+    double longest_{};   // its interval
+    unsigned hitches_{}; // of the minute
+    double minute_spent_{};
+    StallTotals previous_{};
+    double elapsed_{};   // in the current ten minutes
+    unsigned recent_{};  // lines of the current ten minutes
+    unsigned lines_{};   // of the device
+    unsigned omitted_{}; // since the last line
+};
+
 class WaitCensus {
   public:
     void add(double interval, const FrameParts& parts);

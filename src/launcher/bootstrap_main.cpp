@@ -7,11 +7,13 @@
 // The test variant (TDUR_LAUNCHER_FIXTURE) takes its root and trial delay on
 // the command line; the release build uses its own folder and 90 seconds.
 
+#include "launch_diagnostic.hpp"
 #include "tdur/launcher/command_line.hpp"
 #include "tdur/launcher/install_state.hpp"
 #include "tdur/launcher/json.hpp"
 #include "tdur/launcher/options.hpp"
 #include "tdur/launcher/system_preferences.hpp"
+#include "tdur/launcher/trusted_keys.hpp"
 #include "tdur/launcher/updater.hpp"
 
 #include <windows.h>
@@ -35,7 +37,8 @@ constexpr unsigned kReleaseTrialSeconds = 90;
 
 // The release build has no console: a start that stops tells the player
 // why. The test variant only logs.
-int stopped(int code) {
+int stopped(int code, [[maybe_unused]] const fs::path& location = {},
+            [[maybe_unused]] std::string_view detail = {}) {
 #if defined(TDUR_LAUNCHER_FIXTURE)
     return code;
 #else
@@ -80,7 +83,14 @@ int stopped(int code) {
     list.push_back(display_language());
     const std::wstring text =
         widen(Text{french, english}.in(choose_language("auto", list)));
-    MessageBoxW(nullptr, text.c_str(), L"Project Oʻahu", MB_OK | MB_ICONERROR);
+    const auto cause = code == 2                 ? "OAHU-A1 oahu-release.json"
+                       : code == 8               ? "OAHU-A2 tdur_launcher.exe"
+                       : code == 7 || code == 10 ? "OAHU-E1"
+                       : code == 9               ? "OAHU-E3"
+                       : code == 5               ? "OAHU-B2 tdur_launcher.exe"
+                                                 : "OAHU-B6 courant.json";
+    report_dialog(text, choose_language("auto", list),
+                  detail.empty() ? std::string_view(cause) : detail, location);
     return code;
 #endif
 }
@@ -223,7 +233,7 @@ int run(const std::vector<std::wstring>& args) {
         auto installer = start_child(root / widen(kLauncherFileName),
                                      {L"--first-install"}, false, error);
         if (!installer)
-            return stopped(8);
+            return stopped(8, root, error);
         close_child(*installer);
         return 0;
     }
@@ -232,9 +242,9 @@ int run(const std::vector<std::wstring>& args) {
 #if defined(TDUR_LAUNCHER_FIXTURE)
     log.line(std::string(kFixtureMarker) + " bootstrap");
 #endif
-    if (!is_plain_file(state_file(root))) {
+    if (!arguments->has(L"--uninstall") && !is_plain_file(state_file(root))) {
         log.line("not installed: no etat\\courant.json");
-        return stopped(2);
+        return stopped(2, root);
     }
     if (!ensure_private_root(root, error)) {
         log.line("bootstrap refused: " + error);
@@ -243,12 +253,27 @@ int run(const std::vector<std::wstring>& args) {
     const auto lock = RootMutex::acquire(root, 30000, error);
     if (!lock) {
         log.line("bootstrap stopped: " + error);
-        return stopped(3);
+        return stopped(3, root);
     }
     InstallState state;
     if (!load_state(root, state, error)) {
         log.line("bootstrap stopped: " + error);
-        return stopped(3);
+#if !defined(TDUR_LAUNCHER_FIXTURE)
+        if (!arguments->has(L"--uninstall"))
+            return stopped(3, root);
+        CngVerifier verifier;
+        UpdaterConfig config;
+        config.root = root;
+        config.channel = compiled_channel();
+        config.keys = compiled_keys();
+        config.verifier = &verifier;
+        const auto recovered = verified_recovery(config);
+        if (!recovered || !save_state(root, *recovered, error))
+            return stopped(9, root);
+        state = *recovered;
+#else
+        return stopped(3, root);
+#endif
     }
     const fs::path launcher =
         version_folder(root, state.current) / widen(kLauncherFileName);
@@ -278,7 +303,7 @@ int run(const std::vector<std::wstring>& args) {
             log.line("launcher without the uninstall page: " +
                      narrow(candidate.wstring()));
         }
-        return stopped(9);
+        return stopped(9, root);
     }
     if (state.state == SlotState::confirmed) {
         auto child = start_child(
@@ -287,7 +312,7 @@ int run(const std::vector<std::wstring>& args) {
             kFixture, error);
         if (!child) {
             log.line("launcher not started: " + error);
-            return stopped(5);
+            return stopped(5, root, error);
         }
         close_child(*child);
         return 0;
@@ -295,14 +320,14 @@ int run(const std::vector<std::wstring>& args) {
     // Earlier starts that never reached a decision count against the trial.
     if (trial_interrupted(state)) {
         const int code = roll_back(root, state, "trial-interrupted", log);
-        return code == 0 ? 0 : stopped(code);
+        return code == 0 ? 0 : stopped(code, root);
     }
     state.trial_starts += 1;
     if (!save_state(root, state, error))
         log.line("trial count not saved: " + error);
     if (!ensure_plain_directory(health_folder(root), error)) {
         log.line("bootstrap stopped: " + error);
-        return stopped(3);
+        return stopped(3, root);
     }
     const fs::path health =
         health_folder(root) /
@@ -347,7 +372,7 @@ int run(const std::vector<std::wstring>& args) {
         close_child(*child);
     }
     const int code = roll_back(root, state, describe(observation), log);
-    return code == 0 ? 0 : stopped(code);
+    return code == 0 ? 0 : stopped(code, root);
 }
 
 int guarded_run(const std::vector<std::wstring>& args) {

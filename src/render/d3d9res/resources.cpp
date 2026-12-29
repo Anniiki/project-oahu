@@ -40,6 +40,20 @@ HRESULT committed_buffer(ID3D12Device* device, D3D12_HEAP_TYPE type,
                                            state, nullptr, IID_PPV_ARGS(&out));
 }
 
+// Never wrap a draw, a mapped dynamic write or a caller's lock lifetime.
+struct LoadTime {
+    explicit LoadTime(std::int64_t& total) : ticks(total) {
+        QueryPerformanceCounter(&start);
+    }
+    ~LoadTime() {
+        LARGE_INTEGER end{};
+        QueryPerformanceCounter(&end);
+        ticks += end.QuadPart - start.QuadPart;
+    }
+    std::int64_t& ticks;
+    LARGE_INTEGER start{};
+};
+
 std::uint64_t microseconds() {
     LARGE_INTEGER frequency{};
     LARGE_INTEGER counter{};
@@ -338,6 +352,55 @@ ResResult<LockedBox> Texture::lock(std::uint32_t level, std::uint32_t face,
     return LockedBox{state.bits, state.pitch, state.slice_pitch};
 }
 
+LockedBox Texture::front_lock(std::uint32_t level, std::size_t limit) {
+    // UpdateTexture and UpdateSurface can still be reading a SYSTEMMEM
+    // source on the other thread. Do not even inspect its lock state.
+    if (!has_shadow_ || desc_.kind != TextureKind::texture || !lockable() ||
+        level >= levels_ || locks_[level].active) {
+        return {};
+    }
+    const auto slice = level_slice_pitch(level);
+    if (slice > limit)
+        return {};
+    const auto width = level_width(level);
+    auto& state = locks_[level];
+    state.active = true;
+    state.front = true;
+    state.box = {0, 0, 0, width, level_height(level), 1};
+    state.pitch = lock_pitch(*format_, width);
+    state.slice_pitch = slice;
+    state.bits = cpu_.get() + at(cpu_offsets_[level]);
+    return {state.bits, state.pitch, slice};
+}
+
+std::span<const std::byte> Texture::front_unlock(std::uint32_t level) {
+    if (!has_shadow_ || desc_.kind != TextureKind::texture ||
+        level >= levels_ || !locks_[level].front) {
+        return {};
+    }
+    auto& state = locks_[level];
+    const std::span<const std::byte> source(state.bits, at(state.slice_pitch));
+    state = LockState{};
+    return source;
+}
+
+ResResult<void> Texture::front_store(std::uint32_t level,
+                                     std::span<const std::byte> snapshot) {
+    // Neither the shadow nor locks_ may be read here. Both can already
+    // describe another version, even while this level is being uploaded.
+    auto& manager = *owner_;
+    if (!has_shadow_ || desc_.kind != TextureKind::texture ||
+        level >= levels_ || snapshot.size() != level_slice_pitch(level)) {
+        return std::unexpected(
+            manager.refuse(refusal::kLockBounds, kD3dErrInvalidCall));
+    }
+    ++manager.stats_.locks;
+    const auto width = level_width(level);
+    const Box box{0, 0, 0, width, level_height(level), 1};
+    return manager.upload(*this, level, box, snapshot.data(),
+                          lock_pitch(*format_, width), snapshot.size());
+}
+
 ResResult<void> Texture::unlock(std::uint32_t level, std::uint32_t face) {
     auto& m = *owner_;
     if (level >= levels_ || face >= faces_ ||
@@ -423,6 +486,17 @@ Buffer::Buffer(ResourceManager& owner, const BufferDesc& desc, Storage storage)
 
 Buffer::~Buffer() {
     auto& m = *owner_;
+    if (pending_adoption_) {
+        // No GPU use, no ledger entry, no access to the consumer's lists.
+        if (shared_.bytes) {
+            const std::lock_guard lock(m.ranges_mutex_);
+            m.shared_[page_]->ranges.give_back(shared_);
+        }
+        return;
+    }
+    if (initial_) {
+        m.initial_bytes_.fetch_sub(desc_.bytes, std::memory_order_relaxed);
+    }
     if (scratch_) {
         m.ledger_.remove(Mapping::scratch, lock_size_);
     }
@@ -434,6 +508,7 @@ Buffer::~Buffer() {
     if (kept_) {
         m.stats_.buffer_bytes_kept -= desc_.bytes;
     }
+    (void)m.forget(*this);
     if (front_copy_) {
         m.ledger_.remove(Mapping::shadow, desc_.bytes);
         m.stats_.front_bytes -= desc_.bytes;
@@ -448,6 +523,8 @@ Buffer::~Buffer() {
     if (resource_) {
         m.remove_video(video_bytes_);
         m.defer_release(std::move(resource_));
+    } else if (shared_.bytes != 0) {
+        m.deferred_.push_back({{}, m.core_->pending(), page_, shared_});
     }
     if (counted_) {
         --m.live_default_;
@@ -469,7 +546,8 @@ D3D12_GPU_VIRTUAL_ADDRESS Buffer::gpu_address() const {
 ID3D12Resource* Buffer::resource() const {
     switch (storage_) {
     case Storage::gpu:
-        return resource_.Get();
+        return shared_.bytes != 0 ? owner_->shared_[page_]->resource.Get()
+                                  : resource_.Get();
     case Storage::dynamic:
         return owner_->pool_resource(block_);
     case Storage::cpu:
@@ -479,7 +557,7 @@ ID3D12Resource* Buffer::resource() const {
 }
 
 std::uint64_t Buffer::resource_offset() const {
-    return storage_ == Storage::dynamic ? block_.offset : 0U;
+    return storage_ == Storage::dynamic ? block_.offset : shared_.offset;
 }
 
 const std::byte* Buffer::contents() const {
@@ -497,18 +575,22 @@ void Buffer::keep_copy() {
             m.policy_.kept_buffer_bytes) {
         return;
     }
-    std::unique_ptr<std::byte[]> copy;
-    try {
-        copy = std::make_unique_for_overwrite<std::byte[]>(desc_.bytes);
-    } catch (const std::bad_alloc&) {
-        keep_failed_ = true;
-        return;
-    }
-    // A failure leaves the lock to its own, smaller read back, which reports
-    // its error if it fails too; this buffer is not tried again.
-    if (!m.read_back(*this, 0, desc_.bytes, copy.get())) {
-        keep_failed_ = true;
-        return;
+    std::unique_ptr<std::byte[]> copy = m.forget(*this);
+    if (copy) {
+        ++m.stats_.recent_reads;
+    } else {
+        try {
+            copy = std::make_unique_for_overwrite<std::byte[]>(desc_.bytes);
+        } catch (const std::bad_alloc&) {
+            keep_failed_ = true;
+            return;
+        }
+        // A failure leaves the lock to its own, smaller read back, which
+        // reports its error if it fails too; this buffer is not tried again.
+        if (!m.read_back(*this, 0, desc_.bytes, copy.get())) {
+            keep_failed_ = true;
+            return;
+        }
     }
     cpu_ = std::move(copy);
     has_shadow_ = true;
@@ -581,9 +663,11 @@ ResResult<std::byte*> Buffer::lock(std::uint32_t offset, std::uint32_t size,
             m.refuse(refusal::kLockNested, kD3dErrInvalidCall));
     }
     std::byte* bits = nullptr;
+    lock_first_ = !written_;
     if (!has_shadow_ && written_ && !request.read_only) {
+        const auto reads = m.stats_.readbacks;
         keep_copy();
-        if (has_shadow_ && request.do_not_wait) {
+        if (request.do_not_wait && m.stats_.readbacks != reads) {
             ++m.stats_.do_not_wait_waits;
         }
     }
@@ -601,6 +685,9 @@ ResResult<std::byte*> Buffer::lock(std::uint32_t offset, std::uint32_t size,
         bits = scratch_.get();
         if (lock_fill(false, written_, false) == LockFill::zero) {
             std::memset(bits, 0, size);
+        } else if (recent_) {
+            std::memcpy(bits, recent_.get() + offset, size);
+            ++m.stats_.recent_reads;
         } else {
             if (request.do_not_wait) {
                 ++m.stats_.do_not_wait_waits;
@@ -636,13 +723,66 @@ ResResult<void> Buffer::unlock() {
     if (!lock_read_only_) {
         const std::byte* source =
             has_shadow_ ? cpu_.get() + lock_offset_ : scratch_.get();
-        result = m.upload(*this, lock_offset_, lock_size_, source);
+        const bool remembered = lock_first_ && scratch_ &&
+                                desc_.bytes <= m.policy_.recent_buffer_bytes;
+        // The rest of a first partial write reads as zero, as in a resource
+        // of its own: in a range already used, those zeros are sent too.
+        const bool partial = lock_first_ && lock_size_ != desc_.bytes;
+        std::unique_ptr<std::byte[]> whole;
+        if (partial && scratch_ && (remembered || shared_.stale)) {
+            whole.reset(new (std::nothrow) std::byte[desc_.bytes]{});
+            if (whole) {
+                std::memcpy(whole.get() + lock_offset_, source, lock_size_);
+            }
+        }
+        const std::byte* all = has_shadow_ ? cpu_.get() : whole.get();
+        if (partial && shared_.stale && all) {
+            result = m.upload(*this, 0, desc_.bytes, all);
+        } else {
+            result = m.upload(*this, lock_offset_, lock_size_, source);
+        }
+        if (!result) {
+            (void)m.forget(*this); // what the GPU holds is no longer known
+        } else if (recent_) {
+            std::memcpy(recent_.get() + lock_offset_, source, lock_size_);
+        } else if (remembered && !partial) {
+            m.ledger_.remove(Mapping::scratch, lock_size_);
+            m.remember(*this, std::move(scratch_));
+        } else if (remembered && whole) {
+            m.remember(*this, std::move(whole));
+        }
     }
     if (scratch_) {
         m.ledger_.remove(Mapping::scratch, lock_size_);
         scratch_.reset();
     }
     return result;
+}
+
+std::byte* Buffer::front_initial(std::uint32_t offset, std::uint32_t size,
+                                 std::uint32_t flags, std::size_t limit) {
+    // Even a read or a failed attempt ends eligibility. No consultation of
+    // written_, lock_depth_ or any other field the renderer may be changing.
+    if (!std::exchange(first_fill_, false) || offset ||
+        (size && size != desc_.bytes) || desc_.bytes > limit || flags != 0) {
+        return nullptr;
+    }
+    auto& bytes = owner_->initial_bytes_;
+    if (desc_.bytes > ResourceManager::kInitialBudget ||
+        bytes.load(std::memory_order_relaxed) >
+            ResourceManager::kInitialBudget - desc_.bytes) {
+        return nullptr;
+    }
+    // Only the producer adds bytes. A queued destruction can return them.
+    bytes.fetch_add(desc_.bytes, std::memory_order_relaxed);
+    initial_.reset(new (std::nothrow) std::byte[desc_.bytes]{});
+    if (!initial_) {
+        bytes.fetch_sub(desc_.bytes, std::memory_order_relaxed);
+        return nullptr;
+    }
+    front_depth_ = 1;
+    front_range_ = {initial_.get(), 0, desc_.bytes, true};
+    return initial_.get();
 }
 
 std::byte* Buffer::front_lock(std::uint32_t offset, std::uint32_t size,
@@ -711,6 +851,11 @@ std::byte* Buffer::front_lock(std::uint32_t offset, std::uint32_t size,
 }
 
 std::optional<PoolBlock> Buffer::front_unlock() {
+    if (initial_) {
+        initial_.reset();
+        owner_->initial_bytes_.fetch_sub(desc_.bytes,
+                                         std::memory_order_relaxed);
+    }
     front_range_ = {};
     if (--front_depth_ != 0 || !std::exchange(front_renamed_, false)) {
         return std::nullopt;
@@ -731,10 +876,27 @@ void Buffer::adopt(const PoolBlock& block) {
 ResResult<void> Buffer::front_store(std::uint32_t offset, std::uint32_t size,
                                     const std::byte* data) {
     auto& m = *owner_;
-    std::memcpy(cpu_.get() + offset, data, size);
     ++m.stats_.locks;
     ++m.stats_.front_writes;
-    return m.upload(*this, offset, size, data);
+    if (cpu_) {
+        std::memcpy(cpu_.get() + offset, data, size);
+        return m.upload(*this, offset, size, data);
+    }
+    // First complete DEFAULT fill. Keep the same bounded recent copy as
+    // unlock(), including for raw vertex conversions.
+    if (offset != 0 || size != desc_.bytes || written_) {
+        return std::unexpected(
+            m.refuse(refusal::kLockBounds, kD3dErrInvalidCall));
+    }
+    auto uploaded = m.upload(*this, 0, size, data);
+    if (uploaded && size <= m.policy_.recent_buffer_bytes) {
+        std::unique_ptr<std::byte[]> copy(new (std::nothrow) std::byte[size]);
+        if (copy) {
+            std::memcpy(copy.get(), data, size);
+            m.remember(*this, std::move(copy));
+        }
+    }
+    return uploaded;
 }
 
 const char* Buffer::lock_name() const {
@@ -814,6 +976,9 @@ ResourceManager::create(CoreDevice& core, CommandPort& port,
             D3D12_FEATURE_D3D12_OPTIONS8, &options, sizeof(options)))) {
         m->unaligned_blocks_ = options.UnalignedBlockTexturesSupported != FALSE;
     }
+    if (policy.shared_buffer_bytes != 0) {
+        (void)m->add_shared_page(); // before the first load, not in it
+    }
     return m;
 }
 
@@ -838,6 +1003,12 @@ ResourceManager::~ResourceManager() {
         for (auto& page : pages_) {
             if (page.resource) {
                 (void)page.resource.Detach();
+                ++leaked;
+            }
+        }
+        for (auto& page : shared_) {
+            if (page) {
+                (void)page->resource.Detach();
                 ++leaked;
             }
         }
@@ -905,6 +1076,7 @@ std::uint32_t ResourceManager::quality_levels(DXGI_FORMAT format,
 
 ResResult<std::unique_ptr<Texture>>
 ResourceManager::create_texture(const TextureDesc& desc) {
+    LoadTime elapsed(stats_.texture_ticks);
     const FormatEntry* format = format_entry(desc.format);
     if (format == nullptr) {
         return std::unexpected(
@@ -1073,6 +1245,7 @@ ResResult<void> ResourceManager::materialise(Texture& texture) {
 
 ResResult<std::unique_ptr<Buffer>>
 ResourceManager::create_buffer(const BufferDesc& desc) {
+    LoadTime elapsed(stats_.buffer_ticks);
     const bool dynamic = (desc.usage & d3dusage::kDynamic) != 0;
     const bool cpu =
         desc.pool == Pool::system_memory || desc.pool == Pool::scratch;
@@ -1113,18 +1286,19 @@ ResourceManager::create_buffer(const BufferDesc& desc) {
         buffer->has_block_ = true;
         buffer->front_follow(); // its first lock need not wait
     } else if (storage == Buffer::Storage::gpu) {
-        const HRESULT hr = committed_buffer(
-            core_->device(), D3D12_HEAP_TYPE_DEFAULT, desc.bytes,
-            D3D12_RESOURCE_STATE_COMMON, buffer->resource_);
+        const HRESULT hr = create_static(*buffer);
         if (FAILED(hr)) {
             return std::unexpected(
                 refuse(refusal::kDevice, kD3dErrOutOfVideoMemory, hr));
         }
-        buffer->gpu_ = buffer->resource_->GetGPUVirtualAddress();
-        const auto rd = buffer_desc(desc.bytes);
-        buffer->video_bytes_ =
-            core_->device()->GetResourceAllocationInfo(0, 1, &rd).SizeInBytes;
-        add_video(buffer->video_bytes_);
+        if (buffer->resource_) {
+            buffer->gpu_ = buffer->resource_->GetGPUVirtualAddress();
+            const auto rd = buffer_desc(desc.bytes);
+            buffer->video_bytes_ = core_->device()
+                                       ->GetResourceAllocationInfo(0, 1, &rd)
+                                       .SizeInBytes;
+            add_video(buffer->video_bytes_);
+        }
     }
     ++stats_.buffers_created;
     if (desc.pool == Pool::default_pool && !desc.device_owned) {
@@ -1176,8 +1350,27 @@ void ResourceManager::require(Buffer& buffer, D3D12_RESOURCE_STATES state) {
         return;
     }
     scratch_transitions_.clear();
-    buffer.states_.require(0, state, epoch_, scratch_transitions_);
-    queue_transitions(buffer.resource_.Get(), scratch_transitions_);
+    if (buffer.shared_.bytes != 0) {
+        // One state for every way a page is read, else a barrier would come
+        // between two draws that only read it.
+        constexpr auto kReads =
+            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER |
+            D3D12_RESOURCE_STATE_INDEX_BUFFER |
+            D3D12_RESOURCE_STATE_COPY_SOURCE;
+        const auto wanted = (state & ~kReads) == 0 ? kReads : state;
+        auto& states = shared_[buffer.page_]->states;
+        const auto held = states.state(0, epoch_);
+        states.require(0, wanted, epoch_, scratch_transitions_);
+        if (wanted == kReads && held == D3D12_RESOURCE_STATE_COMMON) {
+            // The implicit promotion would only give the state of this read,
+            // not the one the next barrier starts from.
+            scratch_transitions_.push_back(
+                {D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, held, kReads});
+        }
+    } else {
+        buffer.states_.require(0, state, epoch_, scratch_transitions_);
+    }
+    queue_transitions(buffer.resource(), scratch_transitions_);
     if (writes(state)) {
         buffer.written_ = true;
     }
@@ -1231,6 +1424,7 @@ ResResult<void> ResourceManager::upload(Texture& texture,
                                         const Box& box, const std::byte* src,
                                         std::uint32_t pitch,
                                         std::uint64_t slice_pitch) {
+    LoadTime elapsed(stats_.texture_ticks);
     if (auto created = materialise(texture); !created) {
         return created;
     }
@@ -1321,6 +1515,7 @@ ResResult<void> ResourceManager::write(Texture& texture,
 ResResult<void> ResourceManager::upload(Buffer& buffer, std::uint32_t offset,
                                         std::uint32_t size,
                                         const std::byte* src) {
+    LoadTime elapsed(stats_.buffer_ticks);
     const auto chunk = transit_->logic().capacity() / 4;
     for (std::uint64_t done = 0; done < size;) {
         const auto bytes = std::min<std::uint64_t>(chunk, size - done);
@@ -1334,7 +1529,8 @@ ResResult<void> ResourceManager::upload(Buffer& buffer, std::uint32_t offset,
         if (!list) {
             return std::unexpected(list.error());
         }
-        (*list)->CopyBufferRegion(buffer.resource_.Get(), offset + done,
+        (*list)->CopyBufferRegion(buffer.resource(),
+                                  buffer.resource_offset() + offset + done,
                                   transit_->resource(), span->offset, bytes);
         ++stats_.upload_copies;
         stats_.upload_bytes += bytes;
@@ -1357,6 +1553,33 @@ ResResult<void> ResourceManager::wait_fence(std::uint64_t fence) {
     }
     retire();
     return {};
+}
+
+void ResourceManager::remember(Buffer& buffer,
+                               std::unique_ptr<std::byte[]> bytes) {
+    const std::uint64_t size = buffer.desc_.bytes;
+    while (!recent_.empty() &&
+           stats_.recent_bytes + size > policy_.recent_buffer_bytes) {
+        (void)forget(*recent_.front());
+        ++stats_.recent_evictions;
+    }
+    try {
+        buffer.recent_at_ = recent_.insert(recent_.end(), &buffer);
+    } catch (const std::bad_alloc&) {
+        return; // read back when asked for, as before
+    }
+    buffer.recent_ = std::move(bytes);
+    stats_.recent_bytes += size;
+    ledger_.add(Mapping::shadow, size);
+}
+
+std::unique_ptr<std::byte[]> ResourceManager::forget(Buffer& buffer) {
+    if (buffer.recent_) {
+        recent_.erase(buffer.recent_at_);
+        stats_.recent_bytes -= buffer.desc_.bytes;
+        ledger_.remove(Mapping::shadow, buffer.desc_.bytes);
+    }
+    return std::move(buffer.recent_);
 }
 
 void ResourceManager::note_readback(const ReadbackSite& site,
@@ -1529,8 +1752,8 @@ ResResult<void> ResourceManager::read_back(Buffer& buffer, std::uint32_t offset,
     if (!list) {
         return std::unexpected(list.error());
     }
-    (*list)->CopyBufferRegion(readback.Get(), 0, buffer.resource_.Get(), offset,
-                              size);
+    (*list)->CopyBufferRegion(readback.Get(), 0, buffer.resource(),
+                              buffer.resource_offset() + offset, size);
     const auto start = microseconds();
     auto fence = submit();
     if (!fence) {
@@ -1576,8 +1799,17 @@ void ResourceManager::on_submitted(std::uint64_t fence) {
 
 void ResourceManager::retire() {
     const auto completed = core_->completed();
-    std::erase_if(deferred_,
-                  [&](const Deferred& d) { return d.fence <= completed; });
+    std::erase_if(deferred_, [&](Deferred& d) {
+        if (d.fence > completed) {
+            return false;
+        }
+        if (d.shared.bytes != 0) {
+            const std::lock_guard guard(ranges_mutex_);
+            shared_[d.page]->ranges.give_back(d.shared);
+            stats_.shared_bytes -= d.shared.bytes;
+        }
+        return true;
+    });
     transit_->retire(completed);
     const std::lock_guard lock(pool_mutex_);
     pool_.retire(completed);
@@ -1687,8 +1919,114 @@ void ResourceManager::destroy_empty_pages() {
 }
 
 void ResourceManager::defer_release(ComPtr<ID3D12Resource> resource) {
-    deferred_.push_back({std::move(resource), core_->pending()});
+    deferred_.push_back({std::move(resource), core_->pending(), 0, {}});
     ++stats_.deferred_releases;
+}
+
+bool ResourceManager::add_shared_page() {
+    auto made = std::make_unique<SharedPage>();
+    if (FAILED(committed_buffer(core_->device(), D3D12_HEAP_TYPE_DEFAULT,
+                                PageRanges::kBytes, D3D12_RESOURCE_STATE_COMMON,
+                                made->resource))) {
+        return false;
+    }
+    made->gpu = made->resource->GetGPUVirtualAddress();
+    const std::lock_guard guard(ranges_mutex_);
+    if (auto place = std::ranges::find(shared_, nullptr);
+        place != shared_.end()) {
+        *place = std::move(made);
+    } else {
+        shared_.push_back(std::move(made));
+    }
+    ++stats_.shared_pages;
+    add_video(PageRanges::kBytes);
+    return true;
+}
+
+void ResourceManager::drop_empty_shared_pages(std::size_t kept) {
+    const std::lock_guard guard(ranges_mutex_);
+    for (auto& page : shared_) {
+        if (page && page->ranges.used() == 0 && stats_.shared_pages > kept) {
+            page.reset();
+            --stats_.shared_pages;
+            remove_video(PageRanges::kBytes);
+        }
+    }
+}
+
+std::unique_ptr<Buffer> ResourceManager::front_static(const BufferDesc& desc) {
+    if (!desc.bytes || desc.bytes > policy_.shared_buffer_bytes ||
+        desc.bytes > PageRanges::kBytes || desc.device_owned ||
+        (desc.pool != Pool::default_pool && desc.pool != Pool::managed) ||
+        (desc.usage & (d3dusage::kDynamic | d3dusage::kRenderTarget |
+                       d3dusage::kDepthStencil)) ||
+        (desc.format && index_format(desc.format) == DXGI_FORMAT_UNKNOWN))
+        return {};
+    try {
+        std::unique_ptr<Buffer> b(
+            new Buffer(*this, desc, Buffer::Storage::gpu));
+        b->pending_adoption_ = true;
+        b->first_fill_ = true;
+        if (desc.pool == Pool::managed) {
+            b->cpu_ = std::make_unique<std::byte[]>(desc.bytes);
+            b->has_shadow_ = true;
+        }
+        if (share(*b))
+            return b;
+    } catch (const std::bad_alloc&) {
+        // Nothing published. Retry on the ordinary path.
+    }
+    return {};
+}
+
+void ResourceManager::account_shared(const Buffer& b) {
+    ++stats_.shared_buffers;
+    stats_.shared_bytes += b.shared_.bytes;
+}
+
+void ResourceManager::adopt_static(Buffer& b) {
+    b.pending_adoption_ = false;
+    account_shared(b);
+    ++stats_.buffers_created;
+    if (b.has_shadow_) {
+        ledger_.add(Mapping::shadow, b.desc_.bytes);
+    } else {
+        ++live_default_;
+        b.counted_ = true;
+    }
+}
+
+bool ResourceManager::share(Buffer& buffer) {
+    const std::lock_guard guard(ranges_mutex_);
+    for (std::uint32_t i = 0; i < shared_.size(); ++i) {
+        if (!shared_[i]) {
+            continue;
+        }
+        if (const auto range = shared_[i]->ranges.take(buffer.desc_.bytes)) {
+            buffer.page_ = i;
+            buffer.shared_ = *range;
+            buffer.gpu_ = shared_[i]->gpu + range->offset;
+            return true;
+        }
+    }
+    return false;
+}
+
+HRESULT ResourceManager::create_static(Buffer& buffer) {
+    const std::uint64_t bytes = buffer.desc_.bytes;
+    if (bytes <= std::min<std::uint64_t>(policy_.shared_buffer_bytes,
+                                         PageRanges::kBytes)) {
+        try {
+            if (share(buffer) || (add_shared_page() && share(buffer))) {
+                account_shared(buffer);
+                return S_OK;
+            }
+        } catch (const std::bad_alloc&) {
+            // A resource of its own, as without the policy.
+        }
+    }
+    return committed_buffer(core_->device(), D3D12_HEAP_TYPE_DEFAULT, bytes,
+                            D3D12_RESOURCE_STATE_COMMON, buffer.resource_);
 }
 
 void ResourceManager::add_video(std::uint64_t bytes) {
@@ -1722,6 +2060,7 @@ ResResult<void> ResourceManager::reset() {
         destroy_empty_pages();
         list_pages();
     }
+    drop_empty_shared_pages(1);
     ++stats_.resets;
     return {};
 }

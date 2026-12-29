@@ -895,6 +895,29 @@ void test_files() {
     }
     expect(read_small_file(root / L"w.bin", 64, text, error) && text == "de",
            "files: writer content");
+    {
+        OptionValues saved;
+        const auto settings = root / L"etat" / L"options.json";
+        expect(saved.set("launcher.language", "fr") &&
+                   ensure_plain_directory(settings.parent_path(), error) &&
+                   write_new_file(settings, saved.write(), error),
+               "files: synthetic preferences");
+        const HANDLE scanner =
+            CreateFileW(settings.c_str(), GENERIC_READ, FILE_SHARE_DELETE,
+                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        expect(scanner != INVALID_HANDLE_VALUE, "files: hold preferences");
+        if (scanner != INVALID_HANDLE_VALUE) {
+            expect(!read_small_file(settings, 65536, text, error),
+                   "files: ordinary read blocked by scanner");
+            std::jthread release([scanner] {
+                Sleep(200);
+                CloseHandle(scanner);
+            });
+            const auto loaded = read_option_values(root);
+            expect(loaded.value(*find_option("launcher.language")) == "fr",
+                   "files: preferences survive a temporary sharing violation");
+        }
+    }
     const fs::path retired = root / L"retired";
     expect(ensure_plain_directory(retired, error) &&
                write_new_file(retired / L"x.txt", "x", error) &&
@@ -1061,6 +1084,12 @@ void test_install_root() {
 // Reports of the player mode: strict reading, the last session, the ten
 // most recent session reports kept, a session without report.
 void test_player_reports() {
+    expect(session_process_name(L"TDUR_Drive_World.EXE") &&
+               session_process_name(L"TestDriveUnlimited.exe") &&
+               session_process_name(L"tdur_observe_launch.exe") &&
+               !session_process_name(L"tdur_drive_world.exe.old") &&
+               !session_process_name(L"tdur_player.exe"),
+           "player: reopening the launcher also recognizes the native game");
     std::string error;
     const auto ready = read_player_report(
         R"({"command": "check", "result": "ok", "code": "compatible",)"
@@ -1110,6 +1139,22 @@ void test_player_reports() {
         written = written && write_report_file(index, "ok");
     written = written && write_report_file(20, "busy");
     expect(written, "player: reports written");
+    {
+        const auto report = folder / L"play-111.json";
+        const HANDLE scanner =
+            CreateFileW(report.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL, nullptr);
+        expect(scanner != INVALID_HANDLE_VALUE, "player: hold final report");
+        if (scanner != INVALID_HANDLE_VALUE) {
+            std::jthread release([scanner] {
+                Sleep(200);
+                CloseHandle(scanner);
+            });
+            const auto outcome = finish_session(report);
+            expect(outcome.result == "ok" && outcome.session == "s11",
+                   "player: delayed report does not mean abnormal exit");
+        }
+    }
     const auto opts = root / L"etat/options-retail-166a.json";
     const auto last_options = root / L"etat/options-lancement-retail-166a.json";
     expect(write_new_file(opts, R"({"options":{"gameplay.native":"on"}})",
@@ -1145,9 +1190,7 @@ void test_player_reports() {
     expect(remove_tree(root, error), "player: folder removed");
 }
 
-// Shortcuts, the Windows entry and the removal of an installation, in the
-// places of the test: a key under HKCU\Software\ProjetOahu-Essais and
-// folders of the temporary folder; the user's own are never touched.
+// Simulated Windows entry and shortcuts in private test folders.
 void test_uninstall() {
     std::string error;
     std::wstring temp(MAX_PATH + 1, L'\0');
@@ -1231,8 +1274,13 @@ void test_uninstall() {
     expect(remove_uninstall_entry(*places, other, error) &&
                read_uninstall_entry(*places).has_value(),
            "uninstall: the entry of another root is not removed");
-    // Without its bootstrap, an entry is stale and may be written over.
+    expect(!path_exists(places->desktop / kShortcutFileName) &&
+               !path_exists(places->programs / kShortcutFileName),
+           "uninstall: a missing starter cannot claim either shortcut");
+    // Without its bootstrap, an empty root no longer reserves the entry.
     DeleteFileW((root / L"ProjetOahu.exe").c_str());
+    expect(fs::is_empty(root) && !entry_of_another_installation(*places, other),
+           "uninstall: an empty root does not own the entry");
     expect(!entry_of_another_installation(*places, other) &&
                refresh_uninstall_entry(*places, other, "9.9.9", false, error) &&
                read_uninstall_entry(*places)->install_location ==
@@ -1336,6 +1384,8 @@ void test_uninstall() {
                ensure_plain_directory(root / L"programme" / L"0.4.2", error),
            "uninstall: a profile and a version folder written");
     const auto registered = register_installation(*places, root, "0.4.2");
+    if (!registered.detail.empty())
+        std::printf("registration: %s\n", registered.detail.c_str());
     expect(registered.entry && registered.desktop && registered.programs,
            "uninstall: shortcuts and entry registered");
     // The default root is where the programs of the direct renderer go too.
@@ -1420,10 +1470,6 @@ void test_uninstall() {
     expect(removed.ok && removed.root_removed && is_plain_file(personal) &&
                is_plain_directory(request.shader_programs),
            "custom location: parent, personal file and external cache kept");
-    RegDeleteTreeW(HKEY_CURRENT_USER, test_key.c_str());
-    RegDeleteKeyW(HKEY_CURRENT_USER, test_key.c_str());
-    // The tests' own key goes when no other test holds a key under it.
-    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\ProjetOahu-Essais");
     expect(remove_tree(base, error), "uninstall: folders removed");
 }
 

@@ -91,6 +91,7 @@ using RefusalLog = void (*)(const char* event, const char* detail,
 struct DirectOptions {
     bool warp = false;        // software adapter (trials)
     bool debug_layer = false; // when the Graphics Tools are installed
+    bool post_mortem = false; // last operations of a card that stops (DRED)
     std::shared_ptr<ProgramSource> programs;
     // Persistent pipeline library; empty: pipelines in memory only.
     std::filesystem::path pso_cache_file;
@@ -101,6 +102,9 @@ struct DirectOptions {
     bool warm_pipelines = false;
     std::uint32_t max_frame_latency = 2;
     std::uint32_t swap_buffers = 3;
+    // New policy, off by default: a frame waits for the screen even when the
+    // application asks for an immediate one, so that no image is torn.
+    bool wait_for_screen = false;
     // Trials: the times of every frame in the journal.
     bool trace_frames = false;
     // New policy, off by default: the calls of the application are
@@ -124,6 +128,10 @@ struct DirectOptions {
     // left the window, on the thread of the last Release. Must not reenter
     // D3D9.
     void (*destroyed)(HWND window, void* context) noexcept = nullptr;
+    // Called once when the card is gone (removed, hung, reset), after the
+    // journal lines, on the rendering thread, inside the device lock. The
+    // device never comes back: the host ends the game. Must not reenter D3D9.
+    void (*lost)(HWND window, HRESULT reason, void* context) noexcept = nullptr;
     // Copy of the presented image (trials): asked before each
     // presentation; when `capture_wanted` says yes, the image about to be
     // shown (B8G8R8A8, rows from the top, `pitch` bytes apart) is handed to
@@ -166,6 +174,9 @@ struct DirectOptions {
     std::uint64_t warp_scale_budget = UINT64_MAX; // WARP trials only
     bool measure_methods = false; // per-call CPU timings only for profiling
     bool warp_fail_alpha_samples = false; // synthetic compilation failure
+    // Compile the per-sample cutouts on a thread of their own. Until one is
+    // ready its draws keep the ordinary alpha test, one hit per pixel.
+    bool alpha_samples_async = false;
 };
 
 [[nodiscard]] constexpr bool use_draw_recorder(bool requested,
@@ -225,6 +236,12 @@ struct DirectStats {
     std::uint64_t raw_readbacks = 0;   // GPU transfers on cache misses
     std::uint64_t msaa_standard = 0;
     std::uint64_t front_writes = 0; // static buffers written without waiting
+    std::uint64_t front_static_created = 0;
+    std::uint64_t front_static_fallback = 0;
+    std::uint64_t front_static_fills = 0;
+    std::uint64_t front_texture_writes = 0;
+    std::uint64_t front_texture_bytes = 0; // cumulative payload in the queue
+    std::uint64_t front_texture_max = 0;   // largest single payload
     std::uint64_t thread_waits = 0; // for the rendering thread to be at rest
     std::uint64_t state_blocks = 0; // state blocks recorded
     std::string first_refusal;

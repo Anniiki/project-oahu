@@ -60,6 +60,7 @@ struct TestReport {
     std::vector<Earlier> earlier; // the latest one first
     // What the launcher did lately (its Discord status, its updates).
     std::vector<std::string> launcher;
+    std::string installation;
 };
 
 // A line of the launcher's log as it may be posted: cut before any folder,

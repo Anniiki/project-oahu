@@ -1,0 +1,3 @@
+// The two backgrounds of the window, our own pictures.
+OAHU_EARTH RCDATA "earth.jpg"
+OAHU_SPACE RCDATA "space.jpg"

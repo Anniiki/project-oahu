@@ -415,6 +415,59 @@ void scene_logic() {
     d.refusals = 0;
     d.pipelines = 7;
     const auto line = block.take_line(3, d, 2048, 300);
+    dev::LongFrames pauses;
+    check(pauses.sample(-1, 0.5, {}, {}, {}, true).empty() &&
+              pauses.sample(250000, 0.5, {}, {100, 200, 300, 400}, {}, true)
+                  .empty(),
+          "no first interval, no pause at the threshold");
+    const auto pause = pauses.sample(250001, 0.5, {5, 6, 7, 8, 9, 10},
+                                     {120, 600, 350, 480}, {340, 90, 14}, true);
+    check(pause == "n=1 total_us=250001 pipeline_us=10 fence_us=10 "
+                   "texture_us=200 buffer_us=25 dxgi_us=6 latency_us=7 "
+                   "cap_us=7 capture_us=8 readback_us=9 thread=1 idle_us=40 "
+                   "game_us=170 drain_us=45 begin_us=0 flush_us=0 "
+                   "omitted=0",
+          "isolated pause keeps its own deltas and producer");
+    check(pauses.sample(-1, 1, {}, {999}, {}, false).empty(),
+          "reset takes a fresh baseline");
+    for (unsigned i = 1; i < dev::LongFrames::limit; ++i) {
+        const auto next =
+            pauses.sample(500000, 1, {.cap = 40}, {999}, {}, false);
+        check(next.find("fence_us=0 ") != std::string::npos &&
+                  next.find("cap_us=40 ") != std::string::npos,
+              "single-thread pacing, no counter carried from reset");
+    }
+    check(pauses.sample(500000, 1, {}, {}, {}, false).empty(),
+          "bounded even with continuous stalls");
+    for (int i = 0; i < 2400; ++i) // ten minutes at the threshold
+        (void)pauses.sample(250000, 1, {}, {}, {}, false);
+    const auto later = pauses.sample(500000, 1, {}, {}, {}, false);
+    check(later.starts_with("n=17 ") && later.ends_with(" omitted=1"),
+          "a later pause is told, with those left out");
+    unsigned told = 17;
+    for (int i = 0; i < 200000; ++i)
+        told += pauses.sample(300000, 1, {}, {}, {}, false).empty() ? 0u : 1u;
+    check(told == dev::LongFrames::total, "never more than the total");
+    dev::LongFrames road;
+    const auto felt = [&](double us, double game) {
+        (void)road.sample(us, 1, {}, {}, {.game = std::int64_t(game)}, true);
+        return road.minute();
+    };
+    check(felt(90000, 80).empty() && felt(150000, 70).empty() &&
+              felt(41000, 60).empty() && felt(40000, 50).empty(),
+          "nothing before the end of the minute");
+    std::string minute;
+    unsigned lines = 0;
+    for (int i = 0; i < 10000; ++i)
+        if (auto told_now = felt(12000, 0); !told_now.empty())
+            minute = std::move(told_now), ++lines;
+    check(lines == 1 && minute.starts_with("images=3 n=2 total_us=150000 ") &&
+              minute.find(" game_us=70 ") != std::string::npos,
+          "the longest hitch of the minute, once, with their number");
+    road.every_hitch = true;
+    check(felt(50000, 5).starts_with("images=1 n=1 total_us=50000 ") &&
+              felt(12000, 0).empty(),
+          "for a trial, each hitch at once");
     dev::WaitCensus waits;
     waits.add(-1, {});
     for (int i = 0; i < 253; ++i)

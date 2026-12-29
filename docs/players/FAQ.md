@@ -1,4 +1,4 @@
-# Project Oʻahu | Player FAQ (0.1.5)
+# Project Oʻahu | Player FAQ (0.1.6)
 
 Use this FAQ with the [Player Guide](PLAYER-GUIDE.md) for the controller preview. We checked preparing, playing and removing separately with test tools, not yet with the launcher's own buttons in one run.
 

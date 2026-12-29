@@ -2,6 +2,7 @@
 #include "tdur/launcher/game_folder.hpp"
 #include "tdur/launcher/platform.hpp"
 #include "tdur/launcher/system_preferences.hpp"
+#include "tdur/launcher/update_patch.hpp"
 
 #include <windows.h>
 
@@ -201,6 +202,7 @@ void DiscPage::choose_root(const disc::Path& path) {
 }
 
 void DiscPage::choose_source(const disc::Path& path) {
+    copy_note.clear();
     request.source = path;
     installed.clear();
     direct_copy = false;
@@ -220,6 +222,41 @@ void DiscPage::choose_source(const disc::Path& path) {
             language = (language + 1) % std::size(disc::languages);
         }
     }
+    if (first_install)
+        choose_root(request.launcher);
+}
+
+void DiscPage::previewed(const disc::CopyPreview& preview) {
+    checking_copy = false;
+    cancelling = false;
+    setup(!direct_copy && request.destination.empty() ? 2 : 4);
+    if (!preview.valid) {
+        cursor = 0;
+        request.source.clear();
+        direct_copy = false;
+        message = disc_reason(disc::Issue::media, locale);
+        return;
+    }
+    copy_note = local_format(
+        locale, "Quick size check: {} missing, {} different, {} unreadable.",
+        preview.missing, preview.changed, preview.unreadable);
+    if (preview.modified_program) {
+        if (preview.program_bytes == 12'263'424) {
+            copy_note += " ";
+            copy_note += translated(
+                locale, "Modified game, likely Platinum or a repack. Use an "
+                        "original copy "
+                        "or try the official patch if the other files match.");
+        }
+        direct_copy = false;
+        if (request.patch.empty()) {
+            copy_note += " ";
+            copy_note += translated(
+                locale, "Select the extracted official 1.66 A patch.");
+            cursor = 1;
+        }
+    }
+    message.clear();
     if (first_install)
         choose_root(request.launcher);
 }
@@ -450,6 +487,11 @@ std::vector<DiscPage::Row> DiscPage::rows(std::size_t first,
     return result;
 }
 std::string DiscPage::hint() const {
+    if (checking_copy)
+        return std::string(translated(locale, "Reading the copy…"));
+    if (view == View::setup && message.empty() && !copy_note.empty() &&
+        (!first_install || refusal == RootRefusal::none))
+        return copy_note;
     if (view == View::searching)
         return std::string(translated(
             locale, "Looking for discs, ISO images and the 1.66 A patch…"));
@@ -564,10 +606,38 @@ DiscPage::Action DiscPage::input(Input button) {
         else if (view == View::source) {
             choose_source(item.path);
             setup(!direct_copy && request.destination.empty() ? 2 : 4);
+            if (item.path != item.path.root_path() &&
+                is_plain_directory(item.path)) {
+                checking_copy = true;
+                view = View::searching;
+                return preview;
+            }
         } else if (view == View::parent) {
             choose_root(item.path / kRootFolderName);
             setup(refusal == RootRefusal::none ? 4 : 5);
         } else if (view == View::patch) {
+            if (!item.path.empty()) {
+                const auto leaf = ascii_lower(shown(item.path.filename()));
+                const bool game_file = leaf == "testdriveunlimited.exe" ||
+                                       leaf == "testdriveunlimited.bak.exe";
+                bool valid = false;
+                try {
+                    valid = !game_file && disc::UpdatePatch{}.open(item.path);
+                } catch (...) {
+                }
+                if (!valid) {
+                    request.patch.clear();
+                    setup(1);
+                    message =
+                        game_file
+                            ? std::string(translated(
+                                  locale,
+                                  "This is the game program, not the patch. "
+                                  "Select the official 1.66 A patch."))
+                            : disc_reason(disc::Issue::patch_file, locale);
+                    return none;
+                }
+            }
             request.patch = item.path;
             if (!item.path.empty())
                 direct_copy = false;

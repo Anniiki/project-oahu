@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -39,7 +40,11 @@ struct RegistrationPlaces {
     std::wstring uninstall_key; // under HKEY_CURRENT_USER
     std::filesystem::path desktop;
     std::filesystem::path programs; // the Start menu's Programs folder
+    // Uses the same channel and keys as the running launcher.
+    std::function<bool(const std::filesystem::path&)> keep_versions{};
 };
+bool stale_registration(const RegistrationPlaces& places,
+                        const std::filesystem::path& starter);
 std::optional<RegistrationPlaces> user_registration_places(std::string& error);
 // A test variant's places: a key under kTestKeyPrefix and two folders of
 // the test; anything else is refused.

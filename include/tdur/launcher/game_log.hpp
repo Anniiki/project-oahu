@@ -46,6 +46,8 @@ GameLog parse_game_log(std::string_view text);
 // The line the mod writes every minute (frames, machine, game mode,
 // car).
 bool played_minute(const GameLogLine& line);
+bool long_frame(const GameLogLine& line);
+bool short_hitches(const GameLogLine& line); // the worst of a minute
 // What the mod says of the player's wheel: read, lost, refused, its forces.
 bool said_of_wheel(const GameLogLine& line);
 // The window, the screen and the renderer, as this game got them.

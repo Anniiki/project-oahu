@@ -238,7 +238,7 @@ int main() {
         check(discover_local().choices.empty() && reads == 0,
               "no local source");
         sources.images = {L"wrong.iso", L"old.iso"};
-        sources.patches = {L"wrong.exe"};
+        sources.patches = {L"TestDriveUnlimited.bak.exe", L"wrong.exe"};
         check(discover_local().choices.empty(),
               "bad image and missing verified patch");
         sources.images.push_back(L"current.iso");
@@ -287,6 +287,37 @@ int main() {
               "resume from initial setup");
     }
     for (auto locale : tdur::launcher::kLanguages) {
+        DiscPage picked;
+        picked.select_language(locale);
+        picked.open = true;
+        picked.view = DiscPage::View::patch;
+        picked.items = {{}, {L"TestDriveUnlimited.bak.exe", true, "program"}};
+        picked.cursor = 1;
+        picked.input(Input::activate);
+        check(picked.request.patch.empty() && !picked.message.empty(),
+              "A6 game program offered as patch");
+        picked.view = DiscPage::View::source;
+        picked.items = {{},
+                        {std::filesystem::temp_directory_path(), true, "copy"}};
+        picked.cursor = 1;
+        check(picked.input(Input::activate) != Action::none,
+              "A6 no check before copying");
+        picked.previewed({3, 5, 0, true, true});
+        const auto hint = picked.hint();
+        check(!hint.contains("Platinum") && hint.contains("1.66") &&
+                  picked.cursor == 1,
+              "A6 unknown version requests patch");
+        check(hint.contains("3") && hint.contains("5") && !picked.direct_copy,
+              "A6 count and remedy");
+        picked.previewed({3, 5, 0, true, true, 12'263'424});
+        check(picked.hint().contains("Platinum") && picked.cursor == 1,
+              "A6 known size");
+        picked.view = DiscPage::View::patch;
+        picked.items = {{}, {L"other.exe", true, "other"}};
+        picked.cursor = 1;
+        picked.input(Input::activate);
+        check(picked.request.patch.empty() && !picked.message.empty(),
+              "A6 other invalid patch");
         DiscPage page;
         page.select_language(locale, "fr");
         page.open = true;
@@ -375,6 +406,18 @@ int main() {
                       inner.request.destination.empty() && !fs::exists(refused),
                   "nothing made inside a game folder");
         }
+        std::string error;
+        const auto program = base / "TestDriveUnlimited.exe";
+        check(tdur::launcher::write_new_file(program, "synthetic", error),
+              "fake program");
+        std::atomic<bool> stop = false;
+        const auto report = preview_copy(base, stop);
+        check(report.valid && report.modified_program && report.changed == 1 &&
+                  report.missing > 6000,
+              "A6 absent and different");
+        stop = true;
+        check(!preview_copy(base, stop).valid, "A6 cancel");
+        fs::remove(program);
         fs::remove_all(base / L"Euro");
         // Beside the source and the known game: accepted.
         DiscPage beside;

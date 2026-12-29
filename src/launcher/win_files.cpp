@@ -14,6 +14,8 @@ namespace tdur::launcher {
 namespace fs = std::filesystem;
 namespace {
 
+thread_local LaunchReads* launch_reads = nullptr;
+
 class Handle {
   public:
     explicit Handle(HANDLE handle) : handle_(handle) {}
@@ -57,16 +59,28 @@ std::span<const std::uint8_t> as_bytes(std::string_view text) {
 }
 
 // Opens a regular file for reading; reparse points and folders refused.
-HANDLE open_regular_file(const fs::path& file, std::string& error) {
+HANDLE open_regular_file(const fs::path& file, std::string& error,
+                         unsigned sharing_retries = 0) {
     // Sharing deletion lets a concurrent atomic replace of the file succeed;
     // writers are still excluded while the file is read.
-    HANDLE handle = CreateFileW(
-        file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING,
-        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) {
-        error = describe_error("cannot open", file, GetLastError());
-        return INVALID_HANDLE_VALUE;
+    HANDLE handle;
+    for (;;) {
+        handle = CreateFileW(
+            file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (handle != INVALID_HANDLE_VALUE)
+            break;
+        const DWORD failure = GetLastError();
+        if (LaunchReads::retry(file, failure))
+            continue;
+        if (sharing_retries == 0 || (failure != ERROR_SHARING_VIOLATION &&
+                                     failure != ERROR_LOCK_VIOLATION)) {
+            error = describe_error("cannot open", file, failure);
+            return INVALID_HANDLE_VALUE;
+        }
+        --sharing_retries;
+        Sleep(100);
     }
     // The disc file systems (UDF, CDFS) refuse FileAttributeTagInfo with
     // ERROR_INVALID_PARAMETER; the older call gives the same attributes.
@@ -129,6 +143,18 @@ bool remove_tree_at(const fs::path& path, int depth, std::string& error) {
                     names.push_back(name);
             } while (FindNextFileW(find, &data));
             FindClose(find);
+        }
+        // Preserve the signed inventory throughout an interrupted removal.
+        if (depth == 0) {
+            const auto rank = [](const auto& name) {
+                return name == L".oahu-version"
+                           ? 2
+                           : (name == L"oahu-release.json" ? 1 : 0);
+            };
+            std::stable_sort(names.begin(), names.end(),
+                             [&](const auto& left, const auto& right) {
+                                 return rank(left) < rank(right);
+                             });
         }
         for (const auto& name : names) {
             if (!remove_tree_at(path / name, depth + 1, error))
@@ -226,6 +252,25 @@ std::string narrow(std::wstring_view wide) {
     return out;
 }
 
+LaunchReads::LaunchReads(const Logger* log)
+    : previous_(launch_reads), log_(log) {
+    launch_reads = this;
+}
+LaunchReads::~LaunchReads() { launch_reads = previous_; }
+bool LaunchReads::retry(const fs::path& file, unsigned long code) {
+    auto* scope = launch_reads;
+    if (!scope || !scope->left_ ||
+        (code != ERROR_SHARING_VIOLATION && code != ERROR_LOCK_VIOLATION))
+        return false;
+    if (scope->log_ && (scope->left_ == 30 || scope->left_ == 1))
+        scope->log_->line(std::format("sharing error {} on {} in {}", code,
+                                      narrow(file.filename().wstring()),
+                                      narrow(file.wstring())));
+    --scope->left_;
+    Sleep(100);
+    return true;
+}
+
 bool hash_file(const fs::path& file, FileDigest& out, std::string& error) {
     const Handle handle(open_regular_file(file, error));
     if (!handle.valid())
@@ -251,8 +296,9 @@ bool hash_file(const fs::path& file, FileDigest& out, std::string& error) {
 }
 
 bool read_small_file(const fs::path& file, std::size_t max_bytes,
-                     std::string& out, std::string& error) {
-    const Handle handle(open_regular_file(file, error));
+                     std::string& out, std::string& error,
+                     unsigned sharing_retries) {
+    const Handle handle(open_regular_file(file, error, sharing_retries));
     if (!handle.valid())
         return false;
     LARGE_INTEGER size{};
@@ -380,14 +426,22 @@ bool remove_tree(const fs::path& path, std::string& error) {
 }
 
 bool rename_new(const fs::path& from, const fs::path& to, std::string& error) {
-    if (!MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) {
-        error = describe_error("cannot rename", from, GetLastError());
-        return false;
+    // A scanner reads files just written, and a folder does not move while
+    // one of its files is open: three seconds of retries.
+    for (int attempt = 0;; ++attempt) {
+        if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH))
+            return true;
+        const DWORD code = GetLastError();
+        if ((code != ERROR_SHARING_VIOLATION && code != ERROR_ACCESS_DENIED) ||
+            attempt == 60 || path_exists(to)) {
+            error = describe_error("cannot rename", from, code);
+            return false;
+        }
+        Sleep(50);
     }
-    return true;
 }
 
-bool retire_folder(const fs::path& path, std::string& error) {
+bool retire_folder(const fs::path& path, std::string& error, fs::path* moved) {
     if (!path_exists(path))
         return true;
     fs::path aside = path;
@@ -396,6 +450,8 @@ bool retire_folder(const fs::path& path, std::string& error) {
                          temporary_counter.fetch_add(1));
     if (!rename_new(path, aside, error))
         return false;
+    if (moved)
+        *moved = aside;
     return remove_tree(aside, error);
 }
 
@@ -580,7 +636,7 @@ bool copy_verified(const fs::path& from, const fs::path& to,
         return false;
     FileWriter writer(to);
     if (!writer.ok()) {
-        error = writer.error();
+        error = narrow(from.filename().wstring()) + " " + writer.error();
         return false;
     }
     Sha256Hasher hasher;
@@ -599,13 +655,14 @@ bool copy_verified(const fs::path& from, const fs::path& to,
         total += read;
         if (total > expected.size || !writer.write(chunk)) {
             error = total > expected.size ? "local copy larger than expected"
-                                          : writer.error();
+                                          : narrow(from.filename().wstring()) +
+                                                " " + writer.error();
             return false;
         }
         hasher.update(chunk);
     }
     if (!writer.finish()) {
-        error = writer.error();
+        error = narrow(from.filename().wstring()) + " " + writer.error();
         return false;
     }
     if (total != expected.size || hasher.finish() != expected.sha256) {

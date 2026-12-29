@@ -44,6 +44,34 @@ bool contains_em_dash(std::string_view text) {
     return text.find("\xE2\x80\x94") != std::string_view::npos;
 }
 
+void test_redraw() {
+    WindowRedraw target;
+    target.drawn(false);
+    expect(!target.pending() && !target.poll(false),
+           "visible target needs no timer");
+    target.drawn(true);
+    expect(target.pending() && !target.poll(true) && !target.poll(true),
+           "no paint while masked");
+    expect(target.poll(false) && !target.pending() && !target.poll(false),
+           "exactly one repaint after uncovering");
+    target.drawn(true);
+    expect(target.poll(false),
+           "occluded EndDraw, already clear at first probe");
+    target.drawn(true);
+    target.drawn(false);
+    expect(!target.poll(false), "a normal paint cancels the pending probe");
+    target.failed();
+    expect(target.poll(false), "retry a lost target");
+    target.failed();
+    expect(!target.pending(), "no loop on repeated failure");
+    target.drawn(false);
+    target.failed();
+    expect(target.poll(false), "success restores the retry budget");
+    expect(!target.display_returned(0) && target.display_returned(1) &&
+               target.display_returned(2) && !target.display_returned(3),
+           "session display wake also repaints without occlusion");
+}
+
 void test_table() {
     std::set<std::string_view> ids;
     bool defaults_valid = true;
@@ -277,6 +305,14 @@ void test_applied_options() {
         passed_unknown = passed_unknown || option.id == "gameplay.language" ||
                          option.id == "display.resolution";
     expect(!passed_unknown, "without the computer's choices, not passed");
+    const auto unlimited =
+        std::ranges::find(cap->choices, "off", &Choice::value);
+    for (const auto lang : kLanguages) {
+        expect(unlimited != cap->choices.end() &&
+                   cap->help.in(lang).contains(unlimited->label.in(lang)) &&
+                   cap->help.in(lang).contains("VRR"),
+               "frame cap explains display bound");
+    }
     expect(effective_value(*cap, values, full) == "refresh",
            "the frame cap follows the display by default");
     // Choices found on this computer: the copy's languages, the screen.
@@ -463,6 +499,10 @@ void test_video_options() {
                    enabled.set("gameplay.native", "on") &&
                    text(current) == ordinary,
                "native trial requires opt-in and capability");
+        expect(expects_live_session(enabled, current) &&
+                   !expects_live_session(enabled, trial) &&
+                   expects_live_session(values, trial),
+               "only a resolved native session has no live record");
         expect(enabled.set("gameplay.native_sound", "off") &&
                    enabled.set("controls.native_pad", "off") &&
                    enabled.set("controls.dead_zone_left", "25") &&
@@ -1102,6 +1142,9 @@ void test_prepare() {
 }
 
 void test_gates() {
+    expect(play_gate(false, "player-not-started", "OAHU-AV225") !=
+               PlayGate::retry,
+           "AV no automatic reactivation");
     expect(play_gate(true, "", "") == PlayGate::play, "gate: playable");
     expect(play_gate(false, "player-refused", "not-installed") ==
                PlayGate::prepare,
@@ -1202,6 +1245,10 @@ void test_sessions() {
     expect(player_refusal_en("game-running") ==
                "Close the game and try again. (game-running)",
            "player refusal: game-running");
+    expect(player_refusal_en("windows-too-old") ==
+               "This Windows lacks a part the game needs. Install the Windows "
+               "updates, then try again. (windows-too-old)",
+           "player refusal: windows-too-old");
     expect(player_refusal_en("already-running") ==
                "The preview is already running. (already-running)",
            "player refusal: already-running");
@@ -1311,7 +1358,8 @@ void test_uninstall_page() {
                rows[3].kind == RowKind::close,
            "uninstall: what goes, the progress, confirm, cancel");
     expect(!state.purge_progress &&
-               rows[1].label.en.find("kept") != std::string_view::npos,
+               rows[1].label.en.find("including progress") !=
+                   std::string_view::npos,
            "uninstall: the progress is kept by default");
     expect(handle_input(state, Input::next_page, values, {}).kind ==
                    EffectKind::none &&
@@ -1321,7 +1369,8 @@ void test_uninstall_page() {
            "uninstall: no other page and no Play from its page");
     state.focus = 1;
     handle_input(state, Input::activate, values, {});
-    expect(state.purge_progress && rows_of(state)[1].label.en.find("removed") !=
+    expect(state.purge_progress &&
+               rows_of(state)[1].label.en.find("including progress") !=
                                        std::string_view::npos,
            "uninstall: the progress removed only when selected");
     state.focus = 2;
@@ -1393,7 +1442,7 @@ void test_uninstall_page() {
 }
 
 void test_language() {
-    expect(translations().size() == 542,
+    expect(translations().size() == 568,
            "catalogue: a phrase was added or removed");
     std::string_view previous;
     const auto fields = [](std::string_view text) {
@@ -1832,7 +1881,31 @@ void test_shader_messages() {
 } // namespace
 
 int main() {
+    using tdur::launcher::fit_dpi_span;
+    using tdur::launcher::fit_page;
+    const auto left = fit_dpi_span(-1260, 660, -1080, 0);
+    const auto below = fit_dpi_span(1150, 2290, 1080, 2070);
+    const auto drag = fit_dpi_span(-450, 450, -1080, 0);
+    expect(left.origin == -1080 && left.extent == 1080 &&
+               below.origin == 1080 && below.extent == 990 &&
+               drag.origin == -450 && drag.extent == 900,
+           "DPI change: oversized axes fit signed work areas, drags stay free");
+    // At 150% on a portrait screen, the two side columns alone can
+    // consume most of the available width.
+    const auto portrait = fit_page(1080.0f / 1.5f, 1200.0f);
+    expect(portrait.logical(720) >= 1099.99f &&
+               portrait.logical(360) > 549.99f &&
+               portrait.logical(360) < 550.01f,
+           "portrait: a click at the physical centre hits the logical centre");
+    const auto small = fit_page(900, 465);
+    expect(small.logical(465) == 620 && small.logical(900) == 1200,
+           "short desktop: the footer and all columns fit");
+    expect(fit_page(1100, 620).factor == 1 &&
+               fit_page(1920, 1080).factor == 1 &&
+               fit_page(0, 0).logical(0) == 0,
+           "no magnification and no division by zero when minimized");
     test_shader_messages();
+    test_redraw();
     test_table();
     test_defaults_and_states();
     test_values();

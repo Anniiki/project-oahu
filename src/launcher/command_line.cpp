@@ -134,8 +134,9 @@ start_child(const std::filesystem::path& program,
     if (!CreateProcessW(program.c_str(), command.data(), nullptr, nullptr,
                         FALSE, flags, nullptr, folder.c_str(), &startup,
                         &information)) {
+        const DWORD code = GetLastError();
         error = std::format("cannot start {} (error {})",
-                            narrow(program.wstring()), GetLastError());
+                            narrow(program.wstring()), code);
         return std::nullopt;
     }
     CloseHandle(information.hThread);

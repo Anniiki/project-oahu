@@ -132,6 +132,12 @@ struct Port {
 std::unique_ptr<Port> windows_port();
 // The embedded list of the 1.66 A files reads whole: count and total size.
 bool original_list_ready();
+struct CopyPreview {
+    unsigned missing = 0, changed = 0, unreadable = 0;
+    bool modified_program = false, valid = false;
+    std::uint64_t program_bytes = 0;
+};
+CopyPreview preview_copy(const Path& source, const std::atomic<bool>& cancel);
 Result install(Port& port, const Request& request,
                const std::atomic<bool>& cancel, const Report& report);
 } // namespace tdur::launcher::disc

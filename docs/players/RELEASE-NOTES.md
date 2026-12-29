@@ -1,20 +1,30 @@
-# Project Oʻahu player preview 0.1.5
+# Project Oʻahu player preview 0.1.6
 
-## [Download Project Oʻahu 0.1.5 for Windows](https://github.com/Anniiki/project-oahu/releases/download/v0.1.5/ProjectOahu-0.1.5-windows.zip)
+## [Download Project Oʻahu 0.1.6 for Windows](https://github.com/Anniiki/project-oahu/releases/download/v0.1.6/ProjectOahu-0.1.6-windows.zip)
 
 **This ZIP is the only file you need.** The other files in the list below are for the launcher's automatic updates. If you already have the launcher, it updates itself when it opens.
 
-This version only fixes problems. A player who tried 0.1.4 reported the first two: thank you.
+This version repairs the launcher, reduces stutter, and stops the game from freezing when the graphics card fails.
 
-### What is fixed
+### What changes
 
-- **The game fills the screen again.** With the direct renderer, the game could stay in a window with a title bar and a picture cut on the right and at the bottom, whatever display mode you chose. We could reproduce it with a picture larger than the desktop, which is what the old game sees when Windows enlarges texts and apps (125 %, 150 % and so on). The game now covers the whole screen in both full screen modes on our PC; we have not seen it yet on a Windows set above 100 %. In windowed mode, it opens a whole window in the middle of the screen, and that window stays where you move it.
-- **Discord status and the list of games played.** They never worked in any version we published: the launcher was waiting for a file that the game program never wrote. That was our mistake. It writes it now. The status is on by default: to turn it off, use **Preferences** > **Discord status**.
-- **The performance panel hides less of the menus.** In its full view, the **F9** panel becomes smaller at home, in the garage and on the map, and comes back in full on the road. It still covers the title of these menus, and it stays in full over the pause and the options opened on the road: press **F9** to change the view.
-- **A lighter installation.** The launcher no longer copies disc images and archives (ISO, 7z, ZIP and so on) that lie next to the game program. It also refuses to install inside a game folder before it creates anything there.
-- **A more useful test report.** It now also says the scale and position of each screen, the window and the display mode the game really got, and what the launcher did last, Discord included. It still leaves out names and folders, and nothing is sent by itself: you read it, then you choose to post it.
+- **Updating and installing again now work.** With 0.1.3 to 0.1.5, opening a newer ZIP could end with "This installation could not be opened": the check of the installed version was too strict, and one small difference was enough to refuse everything. Open the new ZIP and choose to install: the launcher now finds a damaged or missing file and, if you agree, puts it back. If the old launcher or the game is still open, it asks you to close it, then goes on. We really updated 0.1.3, 0.1.4 and 0.1.5 to this version on one PC. Progress was kept each time.
+- **If your antivirus removed a file**, open the ZIP of this version again: the launcher says which file is missing and offers to put it back.
+- **A new look for the launcher**: the logo of the project, and the Earth seen from space.
+- **No more endless freeze when the graphics card stops responding** (direct renderer). The game now tells you and closes. If it happens again, the test report says what the card was doing. This does not repair the cause: we are still looking for it. We cannot make a card fail on our PC, so only automatic tests have checked this part.
+- **Tearing**: both renderers now wait for the screen by default. On a 160 Hz screen, with the direct renderer, the person who played this build saw no tearing.
+- **Police cars that were invisible but solid** now appear. When a person played this build, the fault struck six police cars that stayed on the road: all six became visible, and three of them passed within 7 meters. We then caused the fault on purpose: with 0.1.5, 32 cars out of 32 stayed invisible, three of them police cars; with this version, 25 out of 25 became visible, all of them other cars.
+- **The adaptive automatic gearbox works**: it used to change nothing in the game.
+- **The right button icons** on the map and in the Options menu.
+- **Fewer pauses with the direct renderer.** The picture could stop for a moment when new trees, fences or roadside objects appeared. A good part of these pauses came from our own renderer, which prepared some effects in the middle of a frame. It now does that work aside. On our test PC, on the same road, the longest pauses added up to 0.7 and 1.0 seconds, instead of 1.3 and 1.8 with 0.1.5. The worst one lasted about 0.1 second instead of 0.4. **Stutter is not gone**: some pauses come from the game itself, for example when a race starts.
+- **The pause caused by our button icons is gone.** The game stopped for almost a tenth of a second when the car first appeared on the road. For a moment, you may now see the original arrows of the game before our icons.
+- **A launcher that fits more screens.** On small screens, on screens turned upright and with a high Windows scale, the window keeps all its buttons within reach. We checked this with pictures made by the program, not on such screens.
+- **Your settings are kept** when another program, such as an antivirus or a backup tool, holds the settings file for a moment.
+- **A clearer message** when Windows lacks a part the game needs: the launcher now asks you to install the Windows updates.
+- **A more useful test report.** It now says how long the short pauses lasted and what the renderer was waiting for. If a vibration is refused, it also says in which situation.
+- **The 64-bit trial** (optional, not the real game yet): route guidance on real roads, buildings in their right place, the solo races of the game against the clock, and one race with five opponents.
 
-New since 0.1.3? The [0.1.4 page](https://github.com/Anniiki/project-oahu/releases/tag/v0.1.4) lists the direct renderer, the installation from your own copy, the settings in the game and the seven languages.
+New since 0.1.4? The [0.1.5 page](https://github.com/Anniiki/project-oahu/releases/tag/v0.1.5) explains the fix for the game that stayed in a window, and the Discord status.
 
 **The game must run from original 1.66 A files.** The original `TestDriveUnlimited.exe` is 16,797,696 bytes. Repacks and mod packs such as Platinum use a different file, even if the menu shows 1.66 A. If the launcher refuses your game, use **Gameplay** > **Install the game from my copy**: it can rebuild the original files from what you own.
 
@@ -28,28 +38,33 @@ New since 0.1.3? The [0.1.4 page](https://github.com/Anniiki/project-oahu/releas
 
 ### How we tested it
 
-Four sessions with the exact game files of this release, on one Windows 11 PC with an AMD card and a 2560 x 1440 screen at 100 %, on a test profile, with captures reviewed one by one:
+Seven sessions with the exact game files of this release, on one Windows 11 PC with an AMD card and a 2560 x 1440 screen at 100 %. Captures of the automatic sessions were reviewed afterwards:
 
-- **Full tour with a simulated Xbox controller, usual renderer:** home, garage, car interior, road, radio, windows, map, GPS target, race start, driving, pause, options and QUIT, in English on a French profile.
-- **The same tour with the direct D3D12 renderer:** no visible difference in the picture. At the same point of the race, the panel showed 74 frames per second with the usual renderer and 156 with the direct one, with a cap at 160.
-- **Simulated wheel with pedals and H-pattern shifter, direct renderer:** pulling away, stalling and restarting, reverse, unplugging and replugging.
-- **OBS game capture, usual renderer:** right picture at home, on the road, on the map and after a race, with the performance panel.
+- **A person played it**, direct D3D12 renderer: about ten minutes of driving and races, then the map. No invisible police car, no tearing seen.
+- **Full tour with a simulated Xbox controller, direct D3D12 renderer:** home, garage, car interior, road, radio, windows, map, GPS target, race start, driving, pause, options and QUIT, in English on a French profile. No new fault seen in the picture.
+- **The same tour with the usual renderer, while OBS captured the game:** right picture in OBS at home, on the road, on the map and after a race, with the performance panel. 13 seconds into the race, the panel showed 66 frames per second here and 143 with the direct renderer, with a cap at 160.
+- **Simulated wheel with pedals and H-pattern shifter, direct renderer:** pulling away, stalling, restarting, reverse, unplugging and replugging.
+- **The settings page in the game, direct renderer:** view distance, texture filtering, frame cap and performance panel changed on the road.
+- **Two drives to look for invisible cars, direct renderer.** The fault did not come up by itself in the first one. We caused it on purpose in the second one, and in one more drive with 0.1.5 to compare.
 
-The window was checked in three more sessions with trial builds of the same code, not again with these exact files: a 3840 x 2160 picture on the 2560 x 1440 screen without borders, which showed the fault before the fix and fills the screen now, exclusive full screen at 1920 x 1080, and a window of 1280 x 720. Each time, the window was measured at the start, at home and on the road. **We could not try a Windows scale above 100 % in a real game**: the placement was only tested by program, from 125 to 300 %.
+**How we measured the pauses.** Four sessions with test builds, two of 0.1.5 and two of an earlier build of 0.1.6, one after the other on the same road, with the direct renderer and the game window in the background. We added up the longest frame of each group of 600 frames on the road, and left out the moments close to our own screenshots. 0.1.6 was better in both pairs, by 45 % and 46 %. A first count on four earlier sessions gave no clear answer, because it also held our screenshots and a loading pause. We then wrote down this rule before the new sessions. One PC only: yours may show another result.
 
-The package was really installed from a game folder with an ISO file and an archive in it, then removed: every copied file was identical, and the source did not change. After that trial, only the test report of the launcher was changed. The first full installation took nine and a half minutes on a hard drive.
+The package was really installed twice from a game folder with an ISO file and an archive in it. Every copied file was identical, the source did not change, and the removal kept the progress.
 
-The game closed normally each time and the original saves were unchanged. These are our own tests. No player has tried this build yet.
+The window modes were not tried again: exclusive full screen, 3840 x 2160 and a 1280 x 720 window were last checked with trial builds of 0.1.5. **We could not try a Windows scale above 100 % in a real game.**
+
+The game closed normally each time and the original saves were unchanged. These are our own tests. No player outside the project has tried this build yet.
 
 ### Still to be checked
 
 - Any version of Windows 10. The game program needs a part of Windows that old versions of Windows 10 may not have: keep yours up to date.
-- The window on a computer with a Windows scale above 100 %, with several screens, or with HDR on.
-- The Discord status and the list of games played with a real Discord. Both halves were tested, each on its own.
+- HDR. Windows scales of 125 % and 150 %, and two screens, worked for two players with 0.1.5.
+- The list of games played on Discord. The Discord status worked for two players with 0.1.5.
 - The "Could not write license data!" fix of 0.1.3: one player could enter their key with 0.1.4. We are waiting for a second one.
 - Every real steering wheel, pedal set, shifter and force feedback.
-- The direct D3D12 renderer on NVIDIA and Intel cards, and switching windows while it runs.
-- Physical controllers and vibration with this exact build, and PlayStation controllers with their button prompts.
+- The direct D3D12 renderer on Intel cards, and switching windows while it runs.
+- A frame cap above the refresh rate of your screen. With a cap at 240 on a 160 Hz screen and the game behind another window, the panel showed about 225. We have not checked it with the game in front.
+- Vibration with this exact build, and PlayStation controllers with their button prompts.
 - Variable refresh rate on real G-SYNC and FreeSync displays.
 - RTSS and Xbox Game Bar overlays with this build. They were last checked with 0.1.0.
 - OBS capture with the direct renderer, and in the windowed and exclusive full screen modes.
@@ -80,15 +95,19 @@ By default, the launcher checks for updates when it opens. It installs them auto
 ### Known issues
 
 - With the usual renderer, the game itself limits the frame rate on fast PCs. The performance panel (**F9**) says so.
-- The direct renderer has been tried on two PCs, both with an AMD card. If something looks wrong, set it to **Off** and send us a test report.
-- One test report shows pauses of one to two and a half seconds during loading. We have not found the cause yet.
+- **NVIDIA with the direct renderer:** one player with an RTX 2080 SUPER played for 20 minutes, then the graphics card stopped responding in another session. We do not know the cause yet. If it happens to you, send us a test report.
+- **Screens wider than 16:9** (21:9, 32:9): menus, map and gauges are still stretched. This is our next work.
+- Do not open an old ZIP again after the update. Use the shortcut. The 0.1.3 ZIP would create a second installation next to the first one.
+- A message about the **license of the game** comes from the original game, not from the launcher, and this project cannot change it.
+- Some pauses remain, while loading and when the game changes screens. One test report of 0.1.4 shows pauses of one to two and a half seconds during loading; we do not know yet if this version shortens them on that computer.
+- Leaving the menu of the Escape key stops the game for about three seconds. It comes from the original game.
 - With a controller, **binding a key** in the options still shows a mouse icon.
 - With a frame cap and the direct renderer, some frames still arrive late, so the graph is not flat.
 - There is no confirmed general fix for traffic stutter.
 
 ### Report a problem
 
-Choose **Preferences** > **Create a test report** and attach the file. It holds your hardware, your screens and their scale, your options, your wheel setup, how your last games ended, the troubles of your last three games and a summary with one line per minute (frame rate, game mode, car). It also holds the last lines of the launcher's own log. It leaves out names, folders and serial numbers. Read it before you post it. For stutter, press **Shift+F9** when it happens: the measure joins the report.
+Choose **Preferences** > **Create a test report** and attach the file. It holds your hardware, your free disk space, whether some parts of Windows are present, your screens and their scale, the versions of the launcher, your options, your wheel setup, how your last games ended, the troubles of your last three games and a summary with one line per minute (frame rate, game mode, car). It also holds the last lines of the launcher's own log. It leaves out names, folders and serial numbers. Read it before you post it. For stutter, press **Shift+F9** when it happens: the measure joins the report.
 
 Keep crash files private. They can contain personal information.
 
@@ -96,9 +115,9 @@ Open a [project issue](https://github.com/Anniiki/project-oahu/issues).
 
 ### Files
 
-- `ProjectOahu-0.1.5-windows.zip` contains the launcher and mod.
+- `ProjectOahu-0.1.6-windows.zip` contains the launcher and mod.
 - Use `SHA256SUMS.txt` to check that your download matches the published files.
-- Matching public source: tag `v0.1.5`. This build also contains parts that are not in the public repository, such as the 64-bit trial, the controller and wheel layers in the game, the button icons, the code that places the performance panel in the game, the settings page in the game, the code that places the game window, the record of the current game for Discord, the lighter steps for trees, lights and signs, the exact frame cap, the fix that keeps the graphics settings, the view distance, the program that copies the game, the brightness for the default renderer, and the fixes for RTSS and OBS.
+- Matching public source: tag `v0.1.6`. This build also contains parts that are not in the public repository, such as the 64-bit trial, the controller and wheel layers in the game, the button icons, the code that places the performance panel in the game, the settings page in the game, the code that places the game window, the record of the current game for Discord, the lighter steps for trees, lights and signs, the exact frame cap, the adaptive gearbox, the fix that keeps the graphics settings, the view distance, the program that copies the game, the brightness for the default renderer, and the fixes for RTSS and OBS.
 
 The download includes no game executable, original game archives, saves or product keys.
 

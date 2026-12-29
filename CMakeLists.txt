@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.25)
-project(TDURecompilation VERSION 0.1.5 LANGUAGES C CXX)
+project(TDURecompilation VERSION 0.1.6 LANGUAGES C CXX)
+if(WIN32)
+    enable_language(RC)
+    include(cmake/program_identity.cmake)
+endif()
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -1507,7 +1511,7 @@ if(BUILD_TESTING)
 
     add_executable(native_drive_loop_test tests/native_drive_loop_test.cpp)
     target_link_libraries(native_drive_loop_test PRIVATE tdur_fixed_step_pump
-        tdur_chase_camera tdur_drive_vehicle tdur_terrain_field)
+        tdur_chase_camera tdur_drive_vehicle tdur_terrain_field tdur_road_network_ia)
     tdur_compile_options(native_drive_loop_test)
     add_test(NAME native_drive_loop_frame_rates COMMAND native_drive_loop_test)
     set_tests_properties(native_drive_loop_frame_rates PROPERTIES TIMEOUT 120)
@@ -1684,4 +1688,11 @@ include(cmake/native_hud.cmake)
 # Launcher of Project Oahu and its signed updates (x64 only).
 if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
     add_subdirectory(src/launcher)
+endif()
+
+if(TARGET tdur_drive_world)
+    oahu_identity(tdur_drive_world tdur_drive_world.exe "Native 64-bit driving client")
+endif()
+if(TARGET tdur_prepare_video_config AND WIN32)
+    oahu_identity(tdur_prepare_video_config tdur_prepare_video_config.exe "Video settings for the game copy")
 endif()

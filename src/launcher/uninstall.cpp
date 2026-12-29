@@ -2,6 +2,7 @@
 
 #include "tdur/launcher/command_line.hpp"
 #include "tdur/launcher/install_root.hpp"
+#include "tdur/launcher/json.hpp"
 #include "tdur/launcher/manifest.hpp"
 #include "tdur/launcher/platform.hpp"
 #include "tdur/launcher/player.hpp"
@@ -64,11 +65,18 @@ bool known_key(std::wstring_view key, std::string& error) {
 
 // A shortcut that may be written: none yet, this root's own, or one whose
 // target is gone.
-bool shortcut_free(const fs::path& link, const fs::path& target) {
+bool shortcut_free(const RegistrationPlaces& places, const fs::path& link,
+                   const fs::path& target) {
     if (!path_exists(link))
         return true;
+    if (!is_plain_file(link))
+        return false;
     const auto points = shortcut_target(link);
-    return !points || same_path(*points, target) || !path_exists(*points);
+    if (!points)
+        return false;
+    if (same_path(*points, target))
+        return true;
+    return stale_registration(places, *points);
 }
 
 std::optional<fs::path> known_folder(REFKNOWNFOLDERID id) {
@@ -81,6 +89,7 @@ std::optional<fs::path> known_folder(REFKNOWNFOLDERID id) {
     return folder;
 }
 
+#if !defined(TDUR_LAUNCHER_FIXTURE) && !defined(TDUR_TEST_REGISTRATION)
 std::string hresult_text(std::string_view what, HRESULT result) {
     return std::format("{}: error 0x{:08X}", what,
                        static_cast<std::uint32_t>(result));
@@ -140,6 +149,7 @@ std::optional<DWORD> get_number(const std::wstring& key, const wchar_t* name) {
     return value;
 }
 
+#endif
 std::uint64_t tree_bytes_at(const fs::path& folder, int depth) {
     if (depth > 32)
         return 0;
@@ -254,6 +264,19 @@ bool write_uninstall_entry(const RegistrationPlaces& places,
                            const UninstallEntry& entry, std::string& error) {
     if (!known_key(places.uninstall_key, error))
         return false;
+#if defined(TDUR_LAUNCHER_FIXTURE) || defined(TDUR_TEST_REGISTRATION)
+    {
+        JsonObject record;
+        record.text("InstallLocation", narrow(entry.install_location));
+        record.text("DisplayName", narrow(entry.display_name));
+        record.text("DisplayVersion", narrow(entry.display_version));
+        record.text("UninstallString", narrow(entry.uninstall_string));
+        record.number("NoModify", 1);
+        record.number("EstimatedSize", entry.estimated_size_kb);
+        return write_file_atomically(
+            places.desktop.parent_path() / L"entry.json", record.str(), error);
+    }
+#else
     HKEY key = nullptr;
     const LSTATUS created = RegCreateKeyExW(
         HKEY_CURRENT_USER, places.uninstall_key.c_str(), 0, nullptr,
@@ -276,10 +299,41 @@ bool write_uninstall_entry(const RegistrationPlaces& places,
     if (!ok)
         error = "cannot write the values of the uninstall entry";
     return ok;
+#endif
 }
 
 std::optional<UninstallEntry>
 read_uninstall_entry(const RegistrationPlaces& places) {
+#if defined(TDUR_LAUNCHER_FIXTURE) || defined(TDUR_TEST_REGISTRATION)
+    {
+        std::string text, error;
+        if (!read_small_file(places.desktop.parent_path() / L"entry.json",
+                             32768, text, error))
+            return {};
+        const auto parsed = json::parse(text, {32768, 4});
+        if (!parsed.value)
+            return {};
+        const auto* name = json::find(*parsed.value, "InstallLocation");
+        if (!name)
+            return {};
+        UninstallEntry simulated;
+        simulated.install_location = widen(json::as_string(*name).value_or(""));
+        const auto field = [&](const char* key) {
+            const auto* value = json::find(*parsed.value, key);
+            return value ? widen(json::as_string(*value).value_or(""))
+                         : std::wstring{};
+        };
+        simulated.display_name = field("DisplayName");
+        simulated.display_version = field("DisplayVersion");
+        simulated.uninstall_string = field("UninstallString");
+        if (const auto* size = json::find(*parsed.value, "EstimatedSize")) {
+            const auto kb = json::as_unsigned(*size).value_or(0);
+            if (kb <= UINT32_MAX)
+                simulated.estimated_size_kb = static_cast<std::uint32_t>(kb);
+        }
+        return simulated;
+    }
+#else
     const auto& key = places.uninstall_key;
     const auto location = get_string(key, L"InstallLocation");
     if (!location)
@@ -293,6 +347,53 @@ read_uninstall_entry(const RegistrationPlaces& places) {
     entry.uninstall_string = get_string(key, L"UninstallString").value_or(L"");
     entry.estimated_size_kb = get_number(key, L"EstimatedSize").value_or(0);
     return entry;
+#endif
+}
+
+// This only determines ownership of shortcuts and the uninstall entry.
+// Existing paths may contain spaces or exceed today's installation limits.
+bool stale_registration(const RegistrationPlaces& places,
+                        const fs::path& path) {
+    const auto root = path.parent_path();
+    if (!same_name_ignoring_case(path.filename().wstring(),
+                                 widen(kBootstrapFileName)) ||
+        !root.is_absolute() || root.root_name().native().size() != 2 ||
+        root.native().find(L':', 2) != std::wstring::npos ||
+        root.lexically_normal() != root ||
+        !same_name_ignoring_case(root.filename().wstring(), kRootFolderName))
+        return false;
+    if (GetDriveTypeW(root.root_path().c_str()) == DRIVE_NO_ROOT_DIR)
+        return true;
+    const auto facts = root_facts(root);
+    if (!facts.fixed_local_volume || facts.reparse_point_in_path ||
+        !is_plain_directory(root.parent_path()))
+        return false;
+    const auto missing = [](const fs::path& item) {
+        return GetFileAttributesW(item.c_str()) == INVALID_FILE_ATTRIBUTES &&
+               GetLastError() == ERROR_FILE_NOT_FOUND;
+    };
+    if (missing(root))
+        return true;
+    if (!is_plain_directory(root) || !missing(path))
+        return false;
+    const auto state_dir = root / L"etat";
+    if (!missing(state_dir)) {
+        if (!is_plain_directory(state_dir))
+            return false;
+        const auto pointer = state_file(root);
+        if (!missing(pointer)) {
+            std::string text, error;
+            if (!is_plain_file(pointer) ||
+                !read_small_file(pointer, 64 * 1024, text, error) ||
+                read_state(text).state)
+                return false;
+        }
+    }
+    const auto parent = programme_folder(root);
+    if (missing(parent))
+        return true;
+    return is_plain_directory(parent) && places.keep_versions &&
+           !places.keep_versions(root);
 }
 
 bool entry_of_another_installation(const RegistrationPlaces& places,
@@ -302,7 +403,7 @@ bool entry_of_another_installation(const RegistrationPlaces& places,
         return false;
     const fs::path location(entry->install_location);
     return !same_path(location, root) && location.is_absolute() &&
-           path_exists(location / widen(kBootstrapFileName));
+           !stale_registration(places, location / widen(kBootstrapFileName));
 }
 
 bool remove_uninstall_entry(const RegistrationPlaces& places,
@@ -312,6 +413,10 @@ bool remove_uninstall_entry(const RegistrationPlaces& places,
     const auto entry = read_uninstall_entry(places);
     if (!entry || !same_path(fs::path(entry->install_location), root))
         return true; // none, or another installation's
+#if defined(TDUR_LAUNCHER_FIXTURE) || defined(TDUR_TEST_REGISTRATION)
+    return DeleteFileW(
+               (places.desktop.parent_path() / L"entry.json").c_str()) != FALSE;
+#else
     const LSTATUS removed =
         RegDeleteTreeW(HKEY_CURRENT_USER, places.uninstall_key.c_str());
     if (removed != ERROR_SUCCESS && removed != ERROR_FILE_NOT_FOUND) {
@@ -327,10 +432,14 @@ bool remove_uninstall_entry(const RegistrationPlaces& places,
         return false;
     }
     return true;
+#endif
 }
 
 bool create_shortcut(const fs::path& link, const fs::path& target,
                      std::string& error) {
+#if defined(TDUR_LAUNCHER_FIXTURE) || defined(TDUR_TEST_REGISTRATION)
+    return write_file_atomically(link, narrow(target.wstring()), error);
+#else
     ComScope com;
     ComPtr<IShellLinkW> shell;
     HRESULT result =
@@ -358,11 +467,20 @@ bool create_shortcut(const fs::path& link, const fs::path& target,
         return false;
     }
     return true;
+#endif
 }
 
 std::optional<fs::path> shortcut_target(const fs::path& link) {
     if (!is_plain_file(link))
         return std::nullopt;
+#if defined(TDUR_LAUNCHER_FIXTURE) || defined(TDUR_TEST_REGISTRATION)
+    {
+        std::string text, why;
+        if (!read_small_file(link, 32768, text, why))
+            return {};
+        return fs::path(widen(text));
+    }
+#else
     ComScope com;
     ComPtr<IShellLinkW> shell;
     if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
@@ -377,12 +495,15 @@ std::optional<fs::path> shortcut_target(const fs::path& link) {
         buffer[0] == L'\0')
         return std::nullopt;
     return fs::path(buffer.data());
+#endif
 }
 
 bool remove_shortcut_to(const fs::path& link, const fs::path& target,
                         std::string& error) {
     if (!path_exists(link))
         return true;
+    if (!is_plain_file(link))
+        return false;
     const auto points = shortcut_target(link);
     if (!points || !same_path(*points, target))
         return true; // someone else's shortcut: left alone
@@ -402,6 +523,11 @@ RegistrationOutcome register_installation(const RegistrationPlaces& places,
                                           const fs::path& root,
                                           std::string_view version) {
     RegistrationOutcome out;
+    const fs::path bootstrap = root / widen(kBootstrapFileName);
+    if (!is_plain_directory(root) || !is_plain_file(bootstrap)) {
+        out.detail = "registration: missing starter";
+        return out;
+    }
     std::string error;
     if (entry_of_another_installation(places, root)) {
         out.detail += "entry: another installation's, left alone; ";
@@ -412,10 +538,9 @@ RegistrationOutcome register_installation(const RegistrationPlaces& places,
         if (!out.entry)
             out.detail += "entry: " + error + "; ";
     }
-    const fs::path bootstrap = root / widen(kBootstrapFileName);
     const auto shortcut = [&](const fs::path& folder, const char* name) {
         const fs::path link = folder / kShortcutFileName;
-        if (!shortcut_free(link, bootstrap)) {
+        if (!shortcut_free(places, link, bootstrap)) {
             out.detail += std::string(name) + ": another installation's, left "
                                               "alone; ";
             return false;
@@ -454,11 +579,26 @@ bool rename_former_shortcuts(const RegistrationPlaces& places,
     const fs::path bootstrap = root / widen(kBootstrapFileName);
     bool ok = true;
     for (const auto& folder : {places.desktop, places.programs}) {
+        const fs::path link = folder / kShortcutFileName;
+        if (is_plain_file(link)) {
+            const auto existing = shortcut_target(link);
+            if (existing && !same_path(*existing, bootstrap) &&
+                stale_registration(places, *existing) &&
+                !create_shortcut(link, bootstrap, error))
+                ok = false;
+        }
         const fs::path former = folder / kFormerShortcutFileName;
+        if (!is_plain_file(former))
+            continue;
         const auto target = shortcut_target(former);
+        if (target && !same_path(*target, bootstrap) &&
+            stale_registration(places, *target)) {
+            if (!remove_shortcut_to(former, *target, error))
+                ok = false;
+            continue;
+        }
         if (!target || !same_path(*target, bootstrap))
             continue;
-        const fs::path link = folder / kShortcutFileName;
         if (path_exists(link)) {
             // Another installation's, or one that starts nothing: the former
             // shortcut, which still works, is not given up for it.
@@ -524,26 +664,35 @@ bool hand_over_uninstall(const fs::path& root, bool purge_progress,
         return false;
     }
     const fs::path temp(std::wstring(buffer.data(), length));
-    // Copies of earlier uninstallations, removed when they no longer run.
-    WIN32_FIND_DATAW data{};
-    const HANDLE find = FindFirstFileExW(
-        (temp / (std::wstring(kHandOverPrefix) + L"*.exe")).c_str(),
-        FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, 0);
-    if (find != INVALID_HANDLE_VALUE) {
-        std::vector<std::wstring> names;
-        do {
-            if ((data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY |
-                                          FILE_ATTRIBUTE_REPARSE_POINT)) == 0)
-                names.emplace_back(data.cFileName);
-        } while (FindNextFileW(find, &data));
-        FindClose(find);
-        for (const auto& name : names)
-            DeleteFileW((temp / name).c_str());
+    // Only earlier copies of this very launcher, never by prefix alone.
+    FileDigest own;
+    std::string ignored;
+    std::error_code ec;
+    if (is_plain_directory(temp) && hash_file(*self, own, ignored)) {
+        for (fs::directory_iterator it(temp, ec), end; !ec && it != end;
+             it.increment(ec)) {
+            const auto path = it->path();
+            const auto name = path.filename().wstring();
+            if (!name.starts_with(kHandOverPrefix) ||
+                !name.ends_with(L".exe") ||
+                name.size() <= kHandOverPrefix.size() + 4 ||
+                name.substr(kHandOverPrefix.size(),
+                            name.size() - kHandOverPrefix.size() - 4)
+                        .find_first_not_of(L"0123456789") !=
+                    std::wstring::npos ||
+                !is_plain_file(path) || fs::hard_link_count(path, ec) != 1 ||
+                ec)
+                continue;
+            FileDigest file;
+            if (hash_file(path, file, ignored) && file.size == own.size &&
+                file.sha256 == own.sha256)
+                DeleteFileW(path.c_str());
+        }
     }
     const fs::path copy =
         temp / (std::wstring(kHandOverPrefix) +
                 std::to_wstring(GetCurrentProcessId()) + L".exe");
-    if (!CopyFileW(self->c_str(), copy.c_str(), FALSE)) {
+    if (!CopyFileW(self->c_str(), copy.c_str(), TRUE)) {
         error =
             std::format("cannot copy the launcher (error {})", GetLastError());
         return false;
@@ -636,43 +785,17 @@ namespace {
 // A scanner may hold a file for a moment: a folder that cannot be set aside
 // is tried again for a few seconds, like the bootstrap below.
 bool retire_patiently(const fs::path& path, std::string& error) {
+    fs::path moved;
     for (int attempt = 0;; ++attempt) {
-        if (retire_folder(path, error))
-            return true;
-        if (attempt == 20 || !path_exists(path))
-            return false;
+        // Retry only the directory we renamed during this removal.
+        const bool ok = moved.empty() ? retire_folder(path, error, &moved)
+                                      : remove_tree(moved, error);
+        if (ok || attempt == 20)
+            return ok;
         Sleep(250);
     }
 }
 
-// What was set aside but not wholly deleted: the launcher's own folders of
-// the root, known by their name and mark. False when one stays.
-bool remove_retired(const fs::path& root, std::string& error) {
-    for (int attempt = 0; attempt < 20; ++attempt) {
-        std::vector<fs::path> retired;
-        std::error_code code;
-        for (fs::directory_iterator it(root, code), end; !code && it != end;
-             it.increment(code)) {
-            const auto name = it->path().filename().wstring();
-            for (const auto& own : {programme_folder(root), root / L"etat"}) {
-                if (name.starts_with(own.filename().wstring() +
-                                     std::wstring(kRetiredMark)) &&
-                    is_plain_directory(it->path()))
-                    retired.push_back(it->path());
-            }
-        }
-        bool held = false;
-        for (const auto& path : retired)
-            held = !remove_tree(path, error) || held;
-        if (!held)
-            return true;
-        Sleep(250);
-    }
-    return false;
-}
-
-// A shortcut held by a scanner can be neither read nor deleted: its release
-// is awaited for a few seconds.
 void await_release(const fs::path& file) {
     for (int attempt = 0; attempt < 20; ++attempt) {
         const HANDLE handle =
@@ -762,6 +885,13 @@ UninstallOutcome uninstall_installation(const UninstallRequest& request) {
         note("player mode removed its entries");
     }
     out.progress_kept = path_exists(profile);
+    if (out.progress_kept && !request.purge_progress &&
+        is_plain_directory(profile)) {
+        const auto mark = profile / L".oahu-kept";
+        if (!path_exists(mark) &&
+            !write_new_file(mark, "Project Oahu progress v1", error))
+            note("progress marker unavailable: " + error);
+    }
 
     // 2. What the launcher placed. Its programs go first, set aside before
     // they are deleted: when a scanner holds one of them the rename fails,
@@ -772,8 +902,6 @@ UninstallOutcome uninstall_installation(const UninstallRequest& request) {
     std::vector<std::string> registrations;
     if (!retire_patiently(root / L"etat", error))
         note("state folder: " + error);
-    if (!remove_retired(root, error))
-        note("retired folder kept: " + error);
     // The bootstrap may still be closing after starting this removal.
     const fs::path bootstrap = root / widen(kBootstrapFileName);
     for (int attempt = 0; path_exists(bootstrap) && attempt < 20; ++attempt) {
@@ -783,6 +911,8 @@ UninstallOutcome uninstall_installation(const UninstallRequest& request) {
     }
     for (const auto& folder :
          {request.places.desktop, request.places.programs}) {
+        if (folder.empty())
+            continue;
         for (const auto name : {kShortcutFileName, kFormerShortcutFileName}) {
             const fs::path link = folder / name;
             await_release(link);
@@ -792,7 +922,8 @@ UninstallOutcome uninstall_installation(const UninstallRequest& request) {
             }
         }
     }
-    if (!remove_uninstall_entry(request.places, root, error)) {
+    if (!request.places.uninstall_key.empty() &&
+        !remove_uninstall_entry(request.places, root, error)) {
         note(error);
         registrations.emplace_back("uninstall entry");
     }

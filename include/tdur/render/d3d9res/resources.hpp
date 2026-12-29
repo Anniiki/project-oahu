@@ -13,18 +13,23 @@
 // materialisation of render targets; Reset; bytes mapped in the process.
 //
 // The host (the D3D9 device or a trial) owns the command
-// list through `CommandPort`. A single thread calls this layer.
+// list through `CommandPort`. The rendering thread owns the manager.
+// The producer may use the explicitly documented front accessors.
 
 #include "tdur/render/d3d12core/d3d12_core.hpp"
+#include "tdur/render/d3d9res/page_ranges.hpp"
 #include "tdur/render/d3d9res/res_format.hpp"
 #include "tdur/render/d3d9res/res_logic.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -105,6 +110,14 @@ struct ResourcePolicy {
     // later locks no longer wait for the GPU (nothing on the GPU writes a
     // D3D9 buffer). Bytes of these copies at most; 0: none.
     std::uint64_t kept_buffer_bytes = 0;
+    // The bytes last written to static DEFAULT buffers, the oldest let go
+    // first: a lock, or a conversion at the first draw, takes them from here
+    // instead of waiting for the GPU. Bytes at most; 0: none.
+    std::uint64_t recent_buffer_bytes = 0;
+    // Static buffers of at most this size share buffers of 16 MiB made
+    // beforehand instead of getting a resource each, which costs the caller
+    // about half a millisecond. 0: none; at most PageRanges::kBytes.
+    std::uint64_t shared_buffer_bytes = 0;
     // Host with a rendering thread: a static buffer of at most `front_buffer`
     // bytes written again and again keeps a second copy, of the application's
     // thread. Bytes of these copies at most; 0: none.
@@ -160,7 +173,15 @@ struct ResourceStats {
     std::uint64_t readbacks = 0;
     std::uint64_t readback_bytes = 0;
     std::uint64_t readback_wait_us = 0;
+    // Creation and transit copies, inclusive of any synchronous GPU waits.
+    std::int64_t texture_ticks{}, buffer_ticks{};
     std::uint64_t buffers_kept = 0;      // copies of kept_buffer_bytes
+    std::uint64_t recent_bytes = 0;      // of recent_buffer_bytes, held now
+    std::uint64_t recent_reads = 0;      // read backs they spared
+    std::uint64_t recent_evictions = 0;
+    std::uint64_t shared_buffers = 0;    // of shared_buffer_bytes, ever made
+    std::uint64_t shared_pages = 0;      // alive now, 16 MiB each
+    std::uint64_t shared_bytes = 0;      // of these pages, taken now
     std::uint64_t buffer_bytes_kept = 0; // now
     std::uint64_t front_copies = 0;      // of front_copy_bytes, ever made
     std::uint64_t front_bytes = 0;       // now
@@ -231,6 +252,14 @@ class Texture {
     [[nodiscard]] ResResult<void> unlock(std::uint32_t level,
                                          std::uint32_t face);
 
+    // Whole 2D MANAGED levels with a shadow. Only the producer touches
+    // these locks and the shadow. Copy the returned span into the queue
+    // before the next lock. Only the consumer calls front_store.
+    [[nodiscard]] LockedBox front_lock(std::uint32_t level, std::size_t limit);
+    [[nodiscard]] std::span<const std::byte> front_unlock(std::uint32_t level);
+    [[nodiscard]] ResResult<void>
+    front_store(std::uint32_t level, std::span<const std::byte> snapshot);
+
     // View descriptions for the host's descriptor heaps.
     [[nodiscard]] bool has_srgb_view() const {
         return format_->view_srgb != DXGI_FORMAT_UNKNOWN;
@@ -250,6 +279,7 @@ class Texture {
     struct LockState {
         bool active = false;
         bool read_only = false;
+        bool front = false;
         Box box;
         std::uint32_t pitch = 0;
         std::uint64_t slice_pitch = 0;
@@ -309,6 +339,12 @@ class Buffer {
     // Null: lock the ordinary way, the rendering thread at rest.
     [[nodiscard]] std::byte*
     front_lock(std::uint32_t offset, std::uint32_t size, std::uint32_t flags);
+    // Only the very first complete write of a newly reserved buffer.
+    [[nodiscard]] std::byte* front_initial(std::uint32_t offset,
+                                           std::uint32_t size,
+                                           std::uint32_t flags,
+                                           std::size_t limit);
+    [[nodiscard]] bool initial_lock() const { return initial_ != nullptr; }
     [[nodiscard]] bool front_locked() const { return front_depth_ != 0; }
     // The version to adopt, when the lock made one.
     [[nodiscard]] std::optional<PoolBlock> front_unlock();
@@ -382,11 +418,19 @@ class Buffer {
     std::uint32_t lock_offset_ = 0;
     std::uint32_t lock_size_ = 0;
     bool lock_read_only_ = false;
+    bool lock_first_ = false; // nothing was written before this lock
     std::unique_ptr<std::byte[]> scratch_;
+    std::unique_ptr<std::byte[]> recent_; // whole, equal to the GPU's bytes
+    std::list<Buffer*>::iterator recent_at_;
     std::uint64_t renames_ = 0;
     std::uint64_t copies_ = 0;
     std::uint64_t video_bytes_ = 0;
+    std::uint32_t page_ = 0; // of shared_, in the manager's shared pages
+    PageRanges::Range shared_;
     bool counted_ = false; // counted against Reset
+    bool pending_adoption_ = false;
+    bool first_fill_ = false; // producer only
+    std::unique_ptr<std::byte[]> initial_;
 };
 
 class ResourceManager {
@@ -407,6 +451,15 @@ class ResourceManager {
     create_texture(const TextureDesc& desc);
     [[nodiscard]] ResResult<std::unique_ptr<Buffer>>
     create_buffer(const BufferDesc& desc);
+
+    // Producer: reserve existing space only. Destroy an unpublished
+    // reservation to cancel it, or enqueue adopt_static before exposing it.
+    [[nodiscard]] std::unique_ptr<Buffer> front_static(const BufferDesc& desc);
+    void adopt_static(Buffer& buffer);
+    static constexpr std::uint32_t kInitialBudget = 4U << 20;
+    [[nodiscard]] std::uint32_t initial_bytes() const {
+        return initial_bytes_.load(std::memory_order_relaxed);
+    }
 
     // Creates the D3D12 resource of a deferred render target now.
     [[nodiscard]] ResResult<void> materialise(Texture& texture);
@@ -493,6 +546,15 @@ class ResourceManager {
     struct Deferred {
         ComPtr<ID3D12Resource> resource;
         std::uint64_t fence = 0;
+        std::uint32_t page = 0; // or a range of a shared page
+        PageRanges::Range shared;
+    };
+    // The state is that of the whole page: D3D12 has one per buffer.
+    struct SharedPage {
+        ComPtr<ID3D12Resource> resource;
+        D3D12_GPU_VIRTUAL_ADDRESS gpu = 0;
+        SubresourceStates states{1, true};
+        PageRanges ranges;
     };
 
     ResError refuse(const char* name, HRESULT result, HRESULT cause = S_OK);
@@ -521,6 +583,15 @@ class ResourceManager {
     [[nodiscard]] HRESULT create_page(const BlockPool::Answer& answer);
     void list_pages();
     void defer_release(ComPtr<ID3D12Resource> resource);
+    // Memory of a static buffer: a range of a shared page, or a resource of
+    // its own when it is too large or no page can be had.
+    [[nodiscard]] HRESULT create_static(Buffer& buffer);
+    [[nodiscard]] bool share(Buffer& buffer);
+    void account_shared(const Buffer& buffer);
+    std::mutex ranges_mutex_;
+    std::atomic<std::uint32_t> initial_bytes_{0};
+    [[nodiscard]] bool add_shared_page();
+    void drop_empty_shared_pages(std::size_t kept);
     void add_video(std::uint64_t bytes);
     void remove_video(std::uint64_t bytes);
     [[nodiscard]] ResResult<void> wait_fence(std::uint64_t fence);
@@ -540,10 +611,16 @@ class ResourceManager {
     std::vector<PoolPage> pages_;
     std::int64_t pages_unlisted_ = 0; // bytes added or freed, for the ledger
     std::vector<Deferred> deferred_;
+    std::vector<std::unique_ptr<SharedPage>> shared_; // null: free place
     std::vector<D3D12_RESOURCE_BARRIER> barriers_;
     std::vector<Transition> scratch_transitions_;
     std::unordered_map<int, D3D12_FEATURE_DATA_FORMAT_SUPPORT> caps_;
     void note_readback(const ReadbackSite& site, std::uint64_t wait_us);
+    // For `ResourcePolicy::recent_buffer_bytes`. With the rendering thread
+    // at rest or on it, as every other method.
+    void remember(Buffer& buffer, std::unique_ptr<std::byte[]> bytes);
+    std::unique_ptr<std::byte[]> forget(Buffer& buffer);
+    std::list<Buffer*> recent_; // the oldest first
     ResourceStats stats_;
     std::vector<ReadbackSite> readback_sites_;
     RefusalCounts refusals_;

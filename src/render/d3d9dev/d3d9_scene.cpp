@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <utility>
 
 namespace tdur::render::d3d9dev {
 
@@ -148,6 +149,70 @@ double percentile(std::vector<double>& values, double fraction) {
         std::ceil(std::clamp(fraction, 0.0, 1.0) * static_cast<double>(n)));
     rank = std::clamp<std::size_t>(rank, 1, n);
     return values[rank - 1];
+}
+
+std::string LongFrames::sample(double interval_us, double us_per_tick,
+                               const FrameParts& parts, StallTotals now,
+                               ProducerSpan producer, bool threaded) {
+    const auto before = previous_;
+    previous_ = now;
+    if (interval_us > 0) {
+        elapsed_ += interval_us;
+        minute_spent_ += interval_us;
+    }
+    if (elapsed_ >= period_us) {
+        elapsed_ = 0;
+        recent_ = 0;
+    }
+    if (interval_us <= hitch_us)
+        return {};
+    // Parallel and nested measurements are not a partition of the interval.
+    const auto us = [us_per_tick](std::int64_t ticks) {
+        return static_cast<double>(ticks) * us_per_tick;
+    };
+    const auto text = [&](unsigned number) {
+        return std::format(
+            "n={} total_us={:.0f} pipeline_us={:.0f} fence_us={:.0f} "
+            "texture_us={:.0f} buffer_us={:.0f} dxgi_us={:.0f} "
+            "latency_us={:.0f} cap_us={:.0f} capture_us={:.0f} "
+            "readback_us={:.0f} thread={} idle_us={:.0f} game_us={:.0f} "
+            "drain_us={:.0f} begin_us={:.0f} flush_us={:.0f}",
+            number, interval_us, parts.pipeline, us(now.fence - before.fence),
+            us(now.texture - before.texture), us(now.buffer - before.buffer),
+            parts.dxgi, parts.latency, threaded ? us(producer.cap) : parts.cap,
+            parts.capture, parts.resource, unsigned(threaded),
+            us(now.idle - before.idle), us(producer.game), us(producer.drain),
+            parts.begin, parts.flush);
+    };
+    if (interval_us <= 250000.0) {
+        ++hitches_;
+        if (every_hitch || interval_us > longest_) {
+            hitch_ = text(hitches_);
+            longest_ = interval_us;
+        }
+        return {};
+    }
+    if (recent_ >= limit || lines_ >= total) {
+        ++omitted_;
+        return {};
+    }
+    ++recent_;
+    return std::format("{} omitted={}", text(++lines_),
+                       std::exchange(omitted_, 0u));
+}
+
+std::string LongFrames::minute() {
+    if (hitch_.empty() || (!every_hitch && minute_spent_ < minute_us)) {
+        if (minute_spent_ >= minute_us)
+            minute_spent_ = 0;
+        return {};
+    }
+    minute_spent_ = 0;
+    longest_ = 0;
+    auto line =
+        std::format("images={} {}", std::exchange(hitches_, 0u), hitch_);
+    hitch_.clear();
+    return line;
 }
 
 void WaitCensus::add(double interval, const FrameParts& parts) {

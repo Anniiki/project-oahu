@@ -1,6 +1,12 @@
 #include "tdur/launcher/updater.hpp"
+#include "launch_diagnostic.hpp"
 
+#include "tdur/launcher/game_folder.hpp"
 #include "tdur/launcher/json.hpp"
+#include "tdur/launcher/player.hpp"
+#include "tdur/launcher/uninstall.hpp"
+#include "tdur/render/d3d9sm2/program_index.hpp"
+#include "tdur/render/d3d9sm2/sm2_hlsl.hpp"
 
 #include <windows.h>
 
@@ -88,8 +94,8 @@ std::optional<Marker> read_marker(const fs::path& folder) {
 // The folder holds exactly the expected files, their parent folders and
 // nothing else; no reparse point anywhere.
 bool tree_matches(const fs::path& folder,
-                  const std::vector<std::string>& expected,
-                  std::string& error) {
+                  const std::vector<std::string>& expected, std::string& error,
+                  bool subset = false) {
     std::vector<TreeEntry> entries;
     if (!list_tree(folder, entries, error))
         return false;
@@ -126,8 +132,14 @@ bool tree_matches(const fs::path& folder,
         }
         found.insert(lowered);
     }
-    if (found != wanted) {
-        error = "missing file in " + narrow(folder.wstring());
+    if (!subset && found != wanted) {
+        for (const auto& path : expected) {
+            if (!found.contains(ascii_lower(path))) {
+                error =
+                    "missing file: " + path + " in " + narrow(folder.wstring());
+                break;
+            }
+        }
         return false;
     }
     return true;
@@ -261,11 +273,15 @@ Step download_file(const UpdaterConfig& config, const Manifest& manifest,
         });
     if (fetched.status != FetchStatus::ok && cancelled(config))
         return {false, ApplyStatus::cancelled, file.asset + ": cancelled"};
+    if (fetched.status != FetchStatus::ok && !writer.error().empty())
+        return {false, ApplyStatus::local_error,
+                file.path + " " + writer.error()};
     if (fetched.status != FetchStatus::ok)
         return {false, status_of(fetched.status),
                 file.asset + ": " + fetched.detail};
     if (!writer.finish())
-        return {false, ApplyStatus::local_error, writer.error()};
+        return {false, ApplyStatus::local_error,
+                file.path + " " + writer.error()};
     bool size_ok = fetched.bytes == file.size;
     bool hash_ok = hasher->finish() == file.sha256;
 #if defined(TDUR_LAUNCHER_FIXTURE)
@@ -340,7 +356,15 @@ bool load_state(const fs::path& root, InstallState& state, std::string& error) {
 
 bool save_state(const fs::path& root, const InstallState& state,
                 std::string& error) {
-    return write_file_atomically(state_file(root), write_state(state), error);
+    const auto text = write_state(state);
+    if (!write_file_atomically(state_file(root), text, error))
+        return false;
+    if (state.state == SlotState::confirmed) {
+        std::string ignored;
+        (void)write_file_atomically(root / L"etat/confirmed.json", text,
+                                    ignored);
+    }
+    return true;
 }
 
 FetchOutcome fetch(const UpdaterConfig& config, const Url& start,
@@ -584,7 +608,8 @@ FolderCheck verify_version_folder(const UpdaterConfig& config,
                                   std::uint64_t expected_sequence) {
     FolderCheck out;
     const fs::path folder = version_folder(config.root, version);
-    if (!is_plain_directory(folder)) {
+    if (!is_plain_directory(programme_folder(config.root)) ||
+        !is_plain_directory(folder)) {
         out.detail = "missing version folder " + to_string(version);
         return out;
     }
@@ -638,8 +663,16 @@ FolderCheck verify_version_folder(const UpdaterConfig& config,
     return out;
 }
 
-ApplyOutcome apply_update(const UpdaterConfig& config,
-                          const CheckOutcome& check) {
+static bool mark_stage(const fs::path& stage, const Manifest& manifest,
+                       const std::string& text, std::string& error) {
+    return write_new_file(child(stage, kEnvelopeFileName), text, error) &&
+           write_new_file(child(stage, kMarkerFileName),
+                          marker_text(manifest, sha256_of(text)), error);
+}
+
+static ApplyOutcome apply_release(const UpdaterConfig& config,
+                                  const CheckOutcome& check,
+                                  const fs::path& package) {
     ApplyOutcome out;
     if ((check.status != CheckStatus::update_available &&
          check.status != CheckStatus::revoked_downgrade) ||
@@ -693,7 +726,7 @@ ApplyOutcome apply_update(const UpdaterConfig& config,
         staging_folder(config.root) /
         widen(std::format("{}-{}-{}.partiel", to_string(next.version),
                           next.sequence, GetCurrentProcessId()));
-    if (!remove_tree(stage, error) || !ensure_plain_directory(stage, error))
+    if (!create_private_directory(stage, error))
         return stop(ApplyStatus::local_error, error);
     const auto fail = [&](ApplyStatus status, std::string detail) {
         std::string ignored;
@@ -720,6 +753,8 @@ ApplyOutcome apply_update(const UpdaterConfig& config,
         if (config.progress)
             config.progress(now_done, total);
     };
+    if (!mark_stage(stage, next, check.envelope_text, error))
+        return fail(ApplyStatus::local_error, error);
     report(0);
     for (const auto& entry : plan.entries) {
         if (cancelled(config))
@@ -730,7 +765,12 @@ ApplyOutcome apply_update(const UpdaterConfig& config,
         const fs::path target = child(stage, file.path);
         fs::path partial = target;
         partial += L".part";
-        if (entry.download) {
+        if (!package.empty()) {
+            if (!copy_verified(child(package, file.path), partial,
+                               {file.size, file.sha256}, error))
+                return fail(ApplyStatus::refused, error);
+            ++out.local_copies;
+        } else if (entry.download) {
             const auto step =
                 download_file(config, next, file, partial,
                               [&](std::uint64_t kept) { report(done + kept); });
@@ -751,15 +791,11 @@ ApplyOutcome apply_update(const UpdaterConfig& config,
     std::vector<std::string> expected;
     for (const auto& file : next.files)
         expected.push_back(file.path);
+    expected.emplace_back(kEnvelopeFileName);
+    expected.emplace_back(kMarkerFileName);
     if (!tree_matches(stage, expected, error))
         return fail(ApplyStatus::refused, error);
     const Sha256 envelope_digest = sha256_of(check.envelope_text);
-    if (!write_new_file(child(stage, kEnvelopeFileName), check.envelope_text,
-                        error) ||
-        !write_new_file(child(stage, kMarkerFileName),
-                        marker_text(next, envelope_digest), error))
-        return fail(ApplyStatus::local_error, error);
-
     const auto lock = RootMutex::acquire(config.root, 30000, error);
     if (!lock)
         return fail(ApplyStatus::local_error, error);
@@ -796,19 +832,165 @@ ApplyOutcome apply_update(const UpdaterConfig& config,
     } else if (!rename_new(stage, destination, error)) {
         return fail(ApplyStatus::local_error, error);
     }
-    const InstallState next_state =
+    auto next_state =
         state_after_apply(fresh, next.version, next.sequence, revokes_current);
+    if (!package.empty() && !current.ok) {
+        note(config,
+             "damaged version excluded from rollback: " + current.detail);
+        next_state.previous.reset();
+        next_state.previous_sequence = 0;
+        if (fresh.previous && fresh.previous_sequence &&
+            verify_version_folder(config, *fresh.previous,
+                                  fresh.previous_sequence)
+                .ok) {
+            next_state.previous = fresh.previous;
+            next_state.previous_sequence = fresh.previous_sequence;
+        }
+    }
     if (!save_state(config.root, next_state, error))
         return stop(ApplyStatus::local_error, error);
     note(config, std::format("update applied: {} on trial, {} bytes "
                              "downloaded, {} local copies",
                              to_string(next.version), out.downloaded_bytes,
                              out.local_copies));
-    apply_retention(config, next_state);
+    // Only the already confirmed baseline and its new trial are needed.
+    if (package.empty())
+        apply_retention(config, next_state);
     return stop(ApplyStatus::applied, "on-trial");
 }
 
+ApplyOutcome apply_update(const UpdaterConfig& config,
+                          const CheckOutcome& check) {
+    return apply_release(config, check, {});
+}
+
 namespace {
+
+bool stage_package(const fs::path& package, const fs::path& stage,
+                   const Manifest& manifest, const std::string& text,
+                   std::string& error) {
+    if (!mark_stage(stage, manifest, text, error))
+        return false;
+    for (const auto& file : manifest.files) {
+        if (!make_parents(stage, file.path, error))
+            return false;
+        const fs::path target = child(stage, file.path);
+        fs::path partial = target;
+        partial += L".part";
+        if (!copy_verified(child(package, file.path), partial,
+                           {file.size, file.sha256}, error) ||
+            !rename_new(partial, target, error))
+            return false;
+    }
+    return true;
+}
+
+// Keep unrecognised files, including any local changes, outside programme.
+// Never take over a different release, a trial, or a tree containing links.
+fs::path repair_receipt(const UpdaterConfig& config, const InstallState& state,
+                        std::string_view program) {
+    return config.root / L"etat" /
+           widen(std::format("repair-{}-{}-{}.once", to_string(state.current),
+                             state.current_sequence, program));
+}
+
+bool repair_folder(const UpdaterConfig& config, const InstallState& state,
+                   const fs::path& package,
+                   const std::function<bool()>& consent, std::string& error,
+                   bool retry_repair) {
+    const auto destination = version_folder(config.root, state.current);
+    const bool present = path_exists(destination);
+    std::vector<TreeEntry> entries;
+    if (present && (!is_plain_directory(destination) ||
+                    !list_tree(destination, entries, error) ||
+                    std::ranges::any_of(entries, [](const auto& e) {
+                        return e.reparse_point;
+                    })))
+        return false;
+    std::string text;
+    if (!is_plain_directory(package) ||
+        !read_small_file(child(package, kEnvelopeFileName), kMaxEnvelopeBytes,
+                         text, error))
+        return false;
+    const auto opened = open_envelope(config, text);
+    if (!opened.manifest || opened.manifest->version != state.current ||
+        opened.manifest->sequence != state.current_sequence) {
+        error = "package not signed for this exact release";
+        return false;
+    }
+    const auto& manifest = *opened.manifest;
+    // Never use a path from a diagnostic as an installation path. The
+    // identifier is a fixed program name, scoped to this signed release.
+    auto cause =
+        verify_version_folder(config, state.current, state.current_sequence)
+            .detail;
+    const auto program = suspect_program(cause);
+    fs::path attempt;
+    if (!program.empty()) {
+        attempt = repair_receipt(config, state, program);
+        std::string receipt, ignored;
+        if (!retry_repair && read_small_file(attempt, 32, receipt, ignored) &&
+            receipt == "verified-v1") {
+            error = "OAHU-AVR " + std::string(program);
+            return false;
+        }
+    }
+    error = cause;
+    if (!package_usable(package, manifest, error) || !consent())
+        return false;
+    error.clear();
+    const auto work =
+        config.root / L"etat" /
+        widen(std::format("reprise-{}-{}-{}", to_string(state.current),
+                          GetCurrentProcessId(), GetTickCount64()));
+    if (!create_private_directory(work, error))
+        return false;
+    const auto stage = work / L"neuf";
+    const auto backup = work / L"ancien";
+    if (!ensure_plain_directory(stage, error) ||
+        !stage_package(package, stage, manifest, text, error)) {
+        std::string ignored;
+        remove_tree(stage, ignored);
+        return false;
+    }
+    if (present) {
+        if (!rename_new(destination, backup, error))
+            return false;
+        note(config, "previous files saved in " + narrow(backup.wstring()));
+    }
+    if (rename_new(stage, destination, error)) {
+        const auto verified = verify_version_folder(config, state.current,
+                                                    state.current_sequence);
+        if (!verified.ok) {
+            error =
+                (suspect_program(verified.detail).empty() ? "" : "OAHU-AVR ") +
+                verified.detail;
+            return false;
+        }
+        // Only a published, reverified release gets a receipt. Recovery
+        // does not depend on being able to persist this advisory file.
+        if (!attempt.empty()) {
+            std::string ignored;
+            if (!write_file_atomically(attempt, "verified-v1", ignored))
+                note(config, "repair receipt unavailable");
+        }
+        return true;
+    }
+    std::string rollback;
+    if (present && !rename_new(backup, destination, rollback))
+        note(config, "restore failed: " + rollback);
+    return false;
+}
+
+bool matches_bootstrap(const Manifest& manifest, const fs::path& path) {
+    std::string ignored;
+    FileDigest actual;
+    return is_plain_file(path) && hash_file(path, actual, ignored) &&
+           std::ranges::any_of(manifest.files, [&](const auto& file) {
+               return file.role == "bootstrap" && actual.size == file.size &&
+                      actual.sha256 == file.sha256;
+           });
+}
 
 // The bootstrap at the top of the root, target of the shortcuts: a copy of
 // the installed version's, checked against its manifest, put in place in
@@ -834,17 +1016,19 @@ bool place_root_bootstrap(const fs::path& root, const Manifest& manifest,
     // Staged in the state folder: the top of the root only ever holds the
     // state folder, the program folder and the bootstrap, the entries the
     // player mode admits there.
-    fs::path partial = root / L"etat" / widen(kBootstrapFileName);
-    partial += L".part";
-    DeleteFileW(partial.c_str());
+    const fs::path partial =
+        root / L"etat" /
+        widen(std::format("bootstrap-{}-{}.part", GetCurrentProcessId(),
+                          GetTickCount64()));
     if (!copy_verified(
             child(version_folder(root, manifest.version), entry->path), partial,
             wanted, error))
         return false;
     if (!MoveFileExW(partial.c_str(), target.c_str(),
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        error = "cannot place the bootstrap: error " +
-                std::to_string(GetLastError());
+        const DWORD code = GetLastError();
+        error =
+            std::format("cannot place {} (error {})", kBootstrapFileName, code);
         DeleteFileW(partial.c_str());
         return false;
     }
@@ -852,6 +1036,383 @@ bool place_root_bootstrap(const fs::path& root, const Manifest& manifest,
 }
 
 } // namespace
+
+bool refresh_starter(const UpdaterConfig& config, const Version& installed,
+                     std::string& error) {
+    const auto lock = RootMutex::acquire(config.root, 3000, error);
+    InstallState state;
+    if (!lock || !load_state(config.root, state, error))
+        return false;
+    if (state.state != SlotState::confirmed || state.current != installed ||
+        state.channel != config.channel.name)
+        return true;
+    bool shared = true;
+    if (!is_plain_directory(config.root) ||
+        !is_plain_directory(config.root / L"etat") ||
+        !is_plain_directory(programme_folder(config.root)) ||
+        !others_may_write(config.root, shared, error) || shared) {
+        error = "unsafe installation root";
+        return false;
+    }
+    const auto checked =
+        verify_version_folder(config, installed, state.current_sequence);
+    if (!checked.ok || !checked.manifest) {
+        error = checked.detail;
+        return false;
+    }
+
+    const auto path = config.root / widen(kBootstrapFileName);
+    if (matches_bootstrap(*checked.manifest, path))
+        return true;
+    if ((path_exists(path) && !is_plain_file(path)) ||
+        root_use(config.root) != RootUse::idle) {
+        error = "bootstrap in use or not a plain file";
+        return false;
+    }
+    return place_root_bootstrap(config.root, *checked.manifest, error);
+}
+
+namespace {} // namespace
+
+std::optional<InstallState> verified_recovery(const UpdaterConfig& config) {
+    const auto parent = programme_folder(config.root);
+    if (!is_plain_directory(config.root) || !is_plain_directory(parent) ||
+        !is_plain_directory(config.root / L"etat"))
+        return {};
+    std::error_code ec;
+    // A shadow of the last confirmed state keeps the refusal history.
+    // It never authorises any code without independent signature checks.
+    std::string text, ignored;
+    if (read_small_file(config.root / L"etat/confirmed.json", 64 * 1024, text,
+                        ignored)) {
+        auto saved = read_state(text);
+        if (saved.state && saved.state->state == SlotState::confirmed &&
+            saved.state->channel == config.channel.name &&
+            !is_refused(*saved.state, saved.state->current,
+                        saved.state->current_sequence) &&
+            verify_version_folder(config, saved.state->current,
+                                  saved.state->current_sequence)
+                .ok) {
+            if (saved.state->previous &&
+                !verify_version_folder(config, *saved.state->previous,
+                                       saved.state->previous_sequence)
+                     .ok) {
+                saved.state->previous.reset();
+                saved.state->previous_sequence = 0;
+            }
+            return saved.state;
+        }
+    }
+    InstallState best;
+    best.channel = config.channel.name;
+    best.state = SlotState::confirmed;
+    for (fs::directory_iterator it(parent, ec), end; !ec && it != end;
+         it.increment(ec)) {
+        const auto version =
+            parse_version(narrow(it->path().filename().wstring()));
+        if (!version || !is_plain_directory(it->path()) ||
+            it->path() != version_folder(config.root, *version))
+            continue;
+        const auto checked = verify_version_folder(config, *version, 0);
+        if (!checked.ok || !checked.manifest || !checked.manifest->sequence)
+            continue;
+        if (!best.current_sequence || *version > best.current) {
+            if (best.current_sequence) {
+                best.previous = best.current;
+                best.previous_sequence = best.current_sequence;
+            }
+            best.current = best.highest_version = *version;
+            best.current_sequence = best.highest_sequence =
+                checked.manifest->sequence;
+        } else if (!best.previous || *version > *best.previous) {
+            best.previous = *version;
+            best.previous_sequence = checked.manifest->sequence;
+        }
+    }
+    if (ec || !best.current_sequence ||
+        best.previous_sequence >= best.current_sequence)
+        return {};
+    if (best.previous)
+        best.state = SlotState::trial;
+    return best;
+}
+
+namespace {
+bool recover_pointer(const UpdaterConfig& config, const fs::path& package,
+                     const std::function<bool()>& consent, std::string& error,
+                     bool retry_repair) {
+    auto restored = verified_recovery(config);
+    if (!restored && !package.empty() && is_plain_directory(package) &&
+        is_plain_directory(programme_folder(config.root))) {
+        std::string envelope;
+        if (!read_small_file(child(package, kEnvelopeFileName),
+                             kMaxEnvelopeBytes, envelope, error))
+            return false;
+        const auto opened = open_envelope(config, envelope);
+        if (!opened.manifest)
+            return false;
+        const auto& release = *opened.manifest;
+        const auto folder = version_folder(config.root, release.version);
+        if (!is_plain_directory(folder))
+            return false;
+        const auto mark = read_marker(folder);
+        if (!mark || mark->version != release.version ||
+            mark->sequence != release.sequence ||
+            mark->envelope_sha256 != sha256_of(envelope)) {
+            error = "no matching signed version for recovery";
+            return false;
+        }
+        InstallState target;
+        target.current = release.version;
+        target.current_sequence = release.sequence;
+        if (!repair_folder(config, target, package, consent, error,
+                           retry_repair))
+            return false;
+        restored = verified_recovery(config);
+    } else if (restored && !consent())
+        return false;
+    if (!restored) {
+        error = "no complete signed version";
+        return false;
+    }
+    const auto pointer = state_file(config.root);
+    if (path_exists(pointer)) {
+        if (!is_plain_file(pointer))
+            return false;
+        const auto backup =
+            pointer.parent_path() /
+            widen(std::format("courant-{}-{}.bak", GetCurrentProcessId(),
+                              GetTickCount64()));
+        if (!CopyFileW(pointer.c_str(), backup.c_str(), TRUE)) {
+            error = "cannot back up pointer";
+            return false;
+        }
+    }
+    note(config, "restoring verified version: " + to_string(restored->current));
+    return save_state(config.root, *restored, error);
+}
+} // namespace
+
+RootUse root_use(const fs::path& root) {
+    if (session_running(root))
+        return RootUse::game;
+    return program_running_under(root) ? RootUse::launcher : RootUse::idle;
+}
+
+bool reopen_installation(const UpdaterConfig& config, const OpenBootstrap& open,
+                         std::string& error, const fs::path& package,
+                         const std::function<bool()>& consent,
+                         RootUse (*usage)(const fs::path&),
+                         const std::function<bool(const Version&)>& offer,
+                         bool retry_repair) {
+    error.clear();
+    bool shared = true;
+    if (!is_plain_directory(config.root) ||
+        !is_plain_directory(config.root / L"etat") ||
+        !others_may_write(config.root, shared, error) || shared) {
+        error = "state: unsafe root or state directory " + error;
+        note(config,
+             "reopen refused: " + error + " " + narrow(config.root.wstring()));
+        return false;
+    }
+    LaunchReads reads(config.log);
+    note(config, "reopen root: " + narrow(config.root.wstring()));
+    const auto refuse = [&](std::string reason) {
+        error = std::move(reason);
+        note(config, "reopen refused: " + error);
+        return false;
+    };
+    const auto lock = RootMutex::acquire(config.root, 30000, error);
+    InstallState current;
+    if (!lock)
+        return refuse("state: " + error);
+    const auto busy = [&] {
+        const auto active = usage(config.root);
+        if (active == RootUse::idle)
+            return false;
+        const auto program = program_running_under(config.root);
+        refuse("busy: " + (program ? narrow(program->filename().wstring())
+                           : active == RootUse::game
+                               ? std::string("game")
+                               : std::string("launcher")));
+        return true;
+    };
+    if (!load_state(config.root, current, error)) {
+        note(config, "invalid state: " + error);
+        if (busy())
+            return false;
+        if (!consent ||
+            !recover_pointer(config, package, consent, error, retry_repair) ||
+            !load_state(config.root, current, error))
+            return refuse("state: " + error);
+    }
+    if (current.channel != config.channel.name || !current.current_sequence ||
+        !is_plain_directory(programme_folder(config.root)))
+        return refuse("folder: channel, sequence or programme invalid");
+    const auto verify = [&] {
+        return verify_version_folder(config, current.current,
+                                     current.current_sequence);
+    };
+    auto checked = verify();
+    if (checked.ok && checked.manifest &&
+        current.state == SlotState::confirmed) {
+        // A later independent healthy launch clears the immediate relapse.
+        for (const auto& file : checked.manifest->files) {
+            const auto key = suspect_program("missing file: " + file.path);
+            if (key.empty() || key != file.path)
+                continue;
+            const auto path = repair_receipt(config, current, key);
+            std::string text, ignored;
+            if (read_small_file(path, 32, text, ignored) &&
+                (text == "verified-v1" || text == "attempted" ||
+                 text == "blocked"))
+                DeleteFileW(path.c_str());
+        }
+    }
+    if ((!checked.ok || !checked.manifest) &&
+        current.state == SlotState::trial && current.previous &&
+        current.previous_sequence) {
+        note(config, "invalid trial: " + checked.detail);
+        if (busy())
+            return false;
+        const auto prior = verify_version_folder(config, *current.previous,
+                                                 current.previous_sequence);
+        if (prior.ok && prior.manifest) {
+            current = state_after_rollback(current, "invalid-trial");
+            if (!save_state(config.root, current, error))
+                return refuse("state: " + error);
+            checked = prior;
+            note(config,
+                 "rolled back invalid trial to " + to_string(current.current));
+        }
+    }
+    bool replacing_broken = false;
+    // A newer package over a launcher still open: showing the old window
+    // would look like an update that did nothing. A closing one gets 3 s.
+    bool held = false;
+    const auto newer_can_start = [&] {
+        for (int attempt = 0; attempt < 30; ++attempt) {
+            if (usage(config.root) == RootUse::idle)
+                return true;
+            Sleep(100);
+        }
+        held = usage(config.root) != RootUse::idle;
+        return !held;
+    };
+    if (offer && current.state == SlotState::confirmed && !package.empty() &&
+        is_plain_directory(package)) {
+        CheckOutcome local;
+        std::string why;
+        if (read_small_file(child(package, kEnvelopeFileName),
+                            kMaxEnvelopeBytes, local.envelope_text, why)) {
+            auto opened = open_envelope(config, local.envelope_text);
+            if (!opened.manifest)
+                why = opened.detail;
+            else if (classify_offer(*opened.manifest, current) ==
+                         Offer::update &&
+                     package_usable(package, *opened.manifest, why) &&
+                     newer_can_start() && offer(opened.manifest->version)) {
+                if (busy())
+                    return false;
+                const auto starter = config.root / widen(kBootstrapFileName);
+                if (checked.ok && checked.manifest &&
+                    ((path_exists(starter) && !is_plain_file(starter)) ||
+                     !place_root_bootstrap(config.root, *checked.manifest,
+                                           error)))
+                    return refuse("bootstrap: " + error);
+                local.status = CheckStatus::update_available;
+                local.manifest = std::move(opened.manifest);
+                local.state = current;
+                const auto applied = apply_release(config, local, package);
+                if (applied.status == ApplyStatus::applied) {
+                    if (!load_state(config.root, current, error))
+                        return refuse("state: " + error);
+                    replacing_broken = !checked.ok;
+                    checked = verify();
+                } else
+                    why = applied.detail;
+            }
+        }
+        if (held)
+            return refuse(usage(config.root) == RootUse::game
+                              ? "busy-update: game"
+                              : "busy-update: launcher");
+        if (!why.empty())
+            note(config, "offline update skipped: " + why);
+    }
+    if (!checked.ok || !checked.manifest) {
+        note(config, "version refused: " + checked.detail);
+        if (busy())
+            return false;
+        if (current.state != SlotState::confirmed || package.empty() ||
+            !consent ||
+            !repair_folder(config, current, package, consent, error,
+                           retry_repair))
+            return refuse("folder: " + checked.detail + " " + error);
+        checked = verify();
+        if (!checked.ok || !checked.manifest)
+            return refuse((suspect_program(checked.detail).empty()
+                               ? "folder: "
+                               : "folder: OAHU-AVR ") +
+                          checked.detail);
+        note(config, "verified after repair");
+    }
+    const auto bootstrap = config.root / widen(kBootstrapFileName);
+    const auto& manifest = *checked.manifest;
+    const bool trial = current.state == SlotState::trial;
+    if (!matches_bootstrap(manifest, bootstrap)) {
+        note(config, "root bootstrap missing or different");
+        // A recovered trial may have lost its starter along with the
+        // pointer. Restore the rollback version, including on a retry.
+        FolderCheck prior;
+        if (trial && !replacing_broken && current.previous &&
+            current.previous_sequence) {
+            prior = verify_version_folder(config, *current.previous,
+                                          current.previous_sequence);
+            if (!prior.ok || !prior.manifest)
+                return refuse("bootstrap: trial mismatch " + prior.detail);
+        }
+        if (!prior.manifest || !matches_bootstrap(*prior.manifest, bootstrap)) {
+            if (busy())
+                return false;
+            const auto& source = prior.manifest ? *prior.manifest : manifest;
+            if ((path_exists(bootstrap) && !is_plain_file(bootstrap)) ||
+                !place_root_bootstrap(config.root, source, error))
+                return refuse("bootstrap: " + error);
+        }
+    }
+    // Keep the checked file open without write or delete sharing until
+    // CreateProcess returns. During a trial the previous starter stays put.
+    HANDLE handle;
+    DWORD failure = 0;
+    do {
+        handle = CreateFileW(bootstrap.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                             nullptr, OPEN_EXISTING,
+                             FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (handle == INVALID_HANDLE_VALUE)
+            failure = GetLastError();
+    } while (handle == INVALID_HANDLE_VALUE &&
+             LaunchReads::retry(bootstrap, failure));
+    if (handle == INVALID_HANDLE_VALUE)
+        return refuse(std::format("bootstrap: {} (error {})",
+                                  kBootstrapFileName, failure));
+    struct Pin {
+        HANDLE file;
+        ~Pin() { CloseHandle(file); }
+    } pin{handle};
+    if (!matches_bootstrap(manifest, bootstrap)) {
+        if (!trial || !current.previous || !current.previous_sequence)
+            return refuse("bootstrap: digest mismatch");
+        const auto prior = verify_version_folder(config, *current.previous,
+                                                 current.previous_sequence);
+        if (!prior.ok || !prior.manifest ||
+            !matches_bootstrap(*prior.manifest, bootstrap))
+            return refuse("bootstrap: trial mismatch " + prior.detail);
+    }
+    if (!open(bootstrap))
+        return refuse("start: " + error);
+    return true;
+}
 
 InstallOutcome install_from_folder(const UpdaterConfig& config,
                                    const fs::path& package) {
@@ -878,8 +1439,17 @@ InstallOutcome install_from_folder(const UpdaterConfig& config,
     const Manifest& manifest = *opened.manifest;
     if (!package_usable(package, manifest, error))
         return stop(error);
-    if (!ensure_plain_directory(config.root / L"etat", error) ||
-        !ensure_plain_directory(staging_folder(config.root), error) ||
+    if (!ensure_plain_directory(config.root / L"etat", error))
+        return stop(error);
+    const auto pending = config.root / L"etat/.oahu-installing";
+    constexpr auto identity = "Project Oahu setup v1";
+    if (path_exists(pending)) {
+        std::string prior;
+        if (!read_small_file(pending, 64, prior, error) || prior != identity)
+            return stop("unknown setup marker");
+    } else if (!write_new_file(pending, identity, error))
+        return stop(error);
+    if (!ensure_plain_directory(staging_folder(config.root), error) ||
         !ensure_plain_directory(programme_folder(config.root), error))
         return stop(error);
     const fs::path destination = version_folder(config.root, manifest.version);
@@ -898,27 +1468,14 @@ InstallOutcome install_from_folder(const UpdaterConfig& config,
             staging_folder(config.root) /
             widen(std::format("{}-{}-{}.partiel", to_string(manifest.version),
                               manifest.sequence, GetCurrentProcessId()));
-        if (!remove_tree(stage, error) || !ensure_plain_directory(stage, error))
+        if (!create_private_directory(stage, error))
             return stop(error);
         const auto fail = [&](std::string detail) {
             std::string ignored;
             remove_tree(stage, ignored);
             return stop(std::move(detail));
         };
-        for (const auto& file : manifest.files) {
-            if (!make_parents(stage, file.path, error))
-                return fail(error);
-            const fs::path target = child(stage, file.path);
-            fs::path partial = target;
-            partial += L".part";
-            if (!copy_verified(child(package, file.path), partial,
-                               {file.size, file.sha256}, error) ||
-                !rename_new(partial, target, error))
-                return fail(error);
-        }
-        if (!write_new_file(child(stage, kEnvelopeFileName), text, error) ||
-            !write_new_file(child(stage, kMarkerFileName),
-                            marker_text(manifest, envelope_digest), error) ||
+        if (!stage_package(package, stage, manifest, text, error) ||
             !rename_new(stage, destination, error))
             return fail(error);
     }
@@ -934,6 +1491,8 @@ InstallOutcome install_from_folder(const UpdaterConfig& config,
     state.state = SlotState::confirmed;
     if (!save_state(config.root, state, error))
         return stop(error);
+    if (is_plain_file(pending))
+        DeleteFileW(pending.c_str());
     note(config, "installed " + to_string(manifest.version));
     out.ok = true;
     return out;
@@ -955,35 +1514,332 @@ std::vector<fs::path> children_of(const fs::path& folder) {
 
 } // namespace
 
-void apply_retention(const UpdaterConfig& config, const InstallState& state) {
-    for (const auto& path : children_of(programme_folder(config.root))) {
-        const std::wstring wide_name = path.filename().wstring();
-        const auto name = narrow(wide_name);
-        std::string error;
-        if (wide_name.find(kRetiredMark) != std::wstring::npos) {
-            // A folder put aside whose deletion was interrupted.
-            if (is_plain_directory(path) && !remove_tree(path, error))
-                note(config, "retired folder kept: " + error);
+namespace {
+bool plain_tree(const fs::path& dir) {
+    std::vector<TreeEntry> entries;
+    std::string error;
+    return is_plain_directory(dir) && list_tree(dir, entries, error) &&
+           std::ranges::none_of(
+               entries, [](const auto& entry) { return entry.reparse_point; });
+}
+
+bool numeric_pair(std::wstring_view id) {
+    auto dash = id.find(L'-');
+    return dash != std::wstring_view::npos && dash > 0 &&
+           dash + 1 < id.size() &&
+           id.substr(0, dash).find_first_not_of(L"0123456789") ==
+               std::wstring_view::npos &&
+           id.substr(dash + 1).find_first_not_of(L"0123456789") ==
+               std::wstring_view::npos;
+}
+
+// Accept only an entire signed tree, possibly under its retired name.
+bool unlinked_file(const fs::path& path);
+
+bool owned_version(const UpdaterConfig& config, const fs::path& dir,
+                   const Version& version, bool subset = false) {
+    if (!plain_tree(dir))
+        return false;
+    auto marker = read_marker(dir);
+    std::string error, text;
+    if (!marker || marker->version != version ||
+        !read_small_file(child(dir, kEnvelopeFileName), kMaxEnvelopeBytes, text,
+                         error) ||
+        marker->envelope_sha256 != sha256_of(text))
+        return false;
+    auto opened = open_envelope(config, text);
+    if (!opened.manifest || opened.manifest->version != version ||
+        opened.manifest->sequence != marker->sequence)
+        return false;
+    std::vector<std::string> files{std::string(kEnvelopeFileName),
+                                   std::string(kMarkerFileName)};
+    for (const auto& item : opened.manifest->files) {
+        files.push_back(item.path);
+        if (subset && !path_exists(child(dir, item.path))) {
+            if (dir.parent_path() == staging_folder(config.root)) {
+                const auto part = item.path + ".part";
+                const auto path = child(dir, part);
+                if (path_exists(path)) {
+                    std::error_code ec;
+                    if (!unlinked_file(path) ||
+                        fs::file_size(path, ec) > item.size || ec)
+                        return false;
+                    files.push_back(part);
+                }
+            }
             continue;
         }
-        const auto version = parse_version(name);
-        if (!version || *version == state.current ||
-            (state.previous && *version == *state.previous))
+        FileDigest actual;
+        if (!hash_file(child(dir, item.path), actual, error) ||
+            actual.size != item.size || actual.sha256 != item.sha256)
+            return false;
+    }
+    return tree_matches(dir, files, error, subset);
+}
+
+bool unlinked_file(const fs::path& path) {
+    if (!is_plain_file(path))
+        return false;
+    auto handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                              FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                              FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+        return false;
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool ok = GetFileInformationByHandle(handle, &info) &&
+                    info.nNumberOfLinks == 1 &&
+                    !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+    CloseHandle(handle);
+    return ok;
+}
+
+void prune_cache(const UpdaterConfig& config) {
+    namespace sm = tdur::render::d3d9sm2;
+    const auto cache = config.root / L"programs";
+    if (!is_plain_directory(cache))
+        return;
+    const auto lease = CreateFileW(
+        (cache / L".prepare.lock").c_str(), GENERIC_WRITE, 0, nullptr,
+        CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    if (lease == INVALID_HANDLE_VALUE)
+        return;
+    struct Close {
+        HANDLE h;
+        ~Close() { CloseHandle(h); }
+    } close{lease};
+    for (std::uint32_t i = 1; i < sm::kTranslatorVersion; ++i) {
+        const auto dir = cache / widen("sm2-t" + std::to_string(i));
+        if (!plain_tree(dir))
             continue;
-        if (!is_plain_directory(path) || !read_marker(path))
+        std::string marker, error;
+        if (!read_small_file(dir / L"drive-v1.ready", 16, marker, error) ||
+            marker != "A5c-v1")
             continue;
-        if (retire_folder(path, error))
-            note(config, "removed old version " + name);
+        sm::ProgramIndex index;
+        if (!index.open(dir / L"programs.bin", i))
+            continue;
+        for (auto name : {L"programs.bin", L"verified.txt", L"compiler.txt",
+                          L"drive-v1.ready"}) {
+            auto path = dir / name;
+            if (unlinked_file(path) && !DeleteFileW(path.c_str()))
+                note(config, "cache held: " + narrow(path.wstring()));
+        }
+        RemoveDirectoryW(dir.c_str());
+    }
+}
+
+} // namespace
+
+bool installed_release(const UpdaterConfig& config, bool cleanup) {
+    bool shared = true;
+    std::string error;
+    InstallState state;
+    if (!is_plain_directory(config.root) ||
+        !is_plain_directory(config.root / L"etat") ||
+        !others_may_write(config.root, shared, error) || shared ||
+        !load_state(config.root, state, error) ||
+        state.channel != config.channel.name)
+        return false;
+    const auto checked =
+        verify_version_folder(config, state.current, state.current_sequence);
+    if (!checked.ok || !checked.manifest)
+        return false;
+    if (!cleanup)
+        return true;
+    if (state.state != SlotState::confirmed ||
+        root_use(config.root) != RootUse::idle)
+        return false;
+    const auto programs = programme_folder(config.root);
+    if (!plain_tree(programs) || !plain_tree(config.root / L"etat"))
+        return false;
+    const auto state_dir = config.root / L"etat";
+    for (const auto& item : children_of(state_dir)) {
+        if (is_plain_file(item)) {
+            if (!unlinked_file(item))
+                return false;
+            continue;
+        }
+        if (item != staging_folder(config.root) &&
+            item != health_folder(config.root) &&
+            item != log_folder(config.root) && item.filename() != L"rapports")
+            return false;
+        for (const auto& child_path : children_of(item))
+            if (!unlinked_file(child_path))
+                return false;
+    }
+    for (const auto& dir : children_of(programs)) {
+        const auto version = parse_version(narrow(dir.filename().wstring()));
+        if (!version || !owned_version(config, dir, *version))
+            return false;
+    }
+    const auto bootstrap = config.root / widen(kBootstrapFileName);
+    if (!matches_bootstrap(*checked.manifest, bootstrap))
+        return false;
+    for (const auto& entry : children_of(config.root)) {
+        if (entry == programs || entry == bootstrap || entry == state_dir)
+            continue;
+        if (entry.filename() == L"joueur" && is_plain_directory(entry))
+            continue;
+        if (entry.filename() == L"jeu" && plain_tree(entry) &&
+            unlinked_file(config.root / L"jeu.inventaire") &&
+            unlinked_file(config.root / L"installation.json"))
+            continue;
+        if ((entry.filename() == L"jeu.inventaire" ||
+             entry.filename() == L"installation.json") &&
+            unlinked_file(entry))
+            continue;
+#if defined(TDUR_LAUNCHER_FIXTURE)
+        if ((entry.filename() == L"fake-prepared" ||
+             entry.filename() == L"fake-player.log") &&
+            unlinked_file(entry))
+            continue;
+#endif
+        // A directory name, even one used for retirement, proves nothing.
+        return false;
+    }
+    return true;
+}
+bool duplicate_cleanup_safe(const UpdaterConfig& config, const fs::path& keep,
+                            const fs::path& package) {
+    return !keep.empty() && !package.empty() &&
+           !folders_overlap(config.root, keep) &&
+           !folders_overlap(config.root, package) &&
+           installed_release(config, true);
+}
+
+namespace {
+bool completed_uninstall_log(const fs::path& path, const fs::path& root) {
+    constexpr std::wstring_view prefix = L"ProjetOahu-desinstallation-";
+    const auto name = path.filename().wstring();
+    if (name.size() != prefix.size() + 12 || !name.starts_with(prefix) ||
+        !name.ends_with(L".log") ||
+        name.substr(prefix.size(), 8).find_first_not_of(L"0123456789") !=
+            std::wstring::npos ||
+        !unlinked_file(path))
+        return false;
+    std::string log, error;
+    if (!read_small_file(path, 65536, log, error))
+        return false;
+    const auto first = " uninstall " + narrow(root.wstring()) + ", progress ";
+    const auto date = narrow(name.substr(prefix.size(), 8));
+    return log.size() > 21 && log[4] == '-' && log[7] == '-' &&
+           log[10] == 'T' && log[19] == 'Z' &&
+           log.substr(0, 4) + log.substr(5, 2) + log.substr(8, 2) == date &&
+           log.find(first) == 20 &&
+           log.find(" uninstall ", 21) == std::string::npos &&
+           (log.ends_with("Z uninstalled, progress kept\n") ||
+            log.ends_with("Z uninstalled, nothing left\n"));
+}
+} // namespace
+
+void clean_installation(const UpdaterConfig& config, const fs::path& temp) {
+    std::string error;
+    const auto lock = RootMutex::acquire(config.root, 0, error);
+    InstallState state;
+    if (!lock || !installed_release(config) ||
+        !load_state(config.root, state, error) ||
+        state.state != SlotState::confirmed ||
+        root_use(config.root) != RootUse::idle)
+        return;
+    const auto current =
+        verify_version_folder(config, state.current, state.current_sequence);
+    if (!current.manifest)
+        return;
+    if (is_plain_directory(temp) && !folders_overlap(temp, config.root)) {
+        for (const auto& path : children_of(temp)) {
+            if (completed_uninstall_log(path, config.root)) {
+                DeleteFileW(path.c_str());
+                continue;
+            }
+            const auto name = path.filename().wstring();
+            constexpr std::wstring_view prefix =
+                L"ProjetOahu-lanceur-desinstallation-";
+            if (name.starts_with(prefix) && name.ends_with(L".exe") &&
+                name.size() > prefix.size() + 4 &&
+                name.substr(prefix.size(), name.size() - prefix.size() - 4)
+                        .find_first_not_of(L"0123456789") ==
+                    std::wstring::npos &&
+                unlinked_file(path)) {
+                FileDigest found;
+                if (hash_file(path, found, error) &&
+                    std::ranges::any_of(current.manifest->files,
+                                        [&](const auto& file) {
+                                            return file.role == "launcher" &&
+                                                   file.size == found.size &&
+                                                   file.sha256 == found.sha256;
+                                        }))
+                    DeleteFileW(path.c_str());
+            }
+        }
+    }
+    apply_retention(config, state);
+}
+
+void apply_retention(const UpdaterConfig& config, const InstallState& state) {
+    std::string error;
+    if (!is_plain_directory(config.root) ||
+        !is_plain_directory(config.root / L"etat") ||
+        !is_plain_directory(programme_folder(config.root)))
+        return;
+    const auto checked =
+        verify_version_folder(config, state.current, state.current_sequence);
+    if (!checked.ok || !checked.manifest)
+        return;
+    const auto discard = [&](const fs::path& dir, bool moved) {
+        if (!(moved ? remove_tree(dir, error) : retire_folder(dir, error)))
+            note(config, "version kept: " + error);
         else
-            note(config, "old version kept: " + error);
-    }
-    for (const auto& path : children_of(staging_folder(config.root))) {
-        if (staging_in_use(path))
+            note(config,
+                 "removed old version " + narrow(dir.filename().wstring()));
+    };
+    for (const auto& path : children_of(programme_folder(config.root))) {
+        auto name = path.filename().wstring();
+        const auto mark = name.find(kRetiredMark);
+        if (mark != std::wstring::npos) {
+            if (!numeric_pair(name.substr(mark + kRetiredMark.size())))
+                continue;
+            name.resize(mark);
+        }
+        const auto version = parse_version(narrow(name));
+        if (!version || *version == state.current || state.previous == version)
             continue;
-        std::string error;
-        if (!remove_tree(path, error))
-            note(config, "staging entry kept: " + error);
+        if (owned_version(config, path, *version, mark != std::wstring::npos))
+            discard(path, mark != std::wstring::npos);
     }
+    const auto pending = staging_folder(config.root);
+    if (is_plain_directory(pending))
+        for (const auto& path : children_of(pending)) {
+            const auto name = path.filename().wstring();
+            if (!name.ends_with(L".partiel") || staging_in_use(path) ||
+                !is_plain_directory(path))
+                continue;
+            const auto marker = read_marker(path);
+            if (!marker)
+                continue;
+            const auto versionPrefix = widen(to_string(marker->version) + "-");
+            const auto prefix =
+                versionPrefix + std::to_wstring(marker->sequence) + L"-";
+            constexpr std::wstring_view suffix = L".partiel";
+            if (name.starts_with(prefix) &&
+                numeric_pair(std::wstring_view(name).substr(
+                    versionPrefix.size(),
+                    name.size() - versionPrefix.size() - suffix.size())) &&
+                owned_version(config, path, marker->version, true))
+                discard(path, true);
+        }
+    if (state.state != SlotState::confirmed)
+        return;
+    for (const auto& path : children_of(config.root / L"etat")) {
+        const auto name = path.filename().wstring();
+        if ((name == L"ProjetOahu.exe.part" ||
+             (name.starts_with(L"bootstrap-") && name.ends_with(L".part") &&
+              name.size() > 15 &&
+              numeric_pair(name.substr(10, name.size() - 15)))) &&
+            unlinked_file(path) && matches_bootstrap(*checked.manifest, path))
+            DeleteFileW(path.c_str());
+    }
+    prune_cache(config);
 }
 
 } // namespace tdur::launcher

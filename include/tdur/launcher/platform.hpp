@@ -54,11 +54,28 @@ struct FileDigest {
     Sha256 sha256;
 };
 
+// One retry budget shared across all reads of a launch check on this thread.
+class Logger;
+class LaunchReads {
+  public:
+    explicit LaunchReads(const Logger* log);
+    ~LaunchReads();
+    LaunchReads(const LaunchReads&) = delete;
+    LaunchReads& operator=(const LaunchReads&) = delete;
+    static bool retry(const std::filesystem::path& file, unsigned long code);
+
+  private:
+    LaunchReads* previous_;
+    const Logger* log_;
+    unsigned left_ = 30;
+};
+
 // Regular files only: a reparse point or a folder is refused.
 bool hash_file(const std::filesystem::path& file, FileDigest& out,
                std::string& error);
 bool read_small_file(const std::filesystem::path& file, std::size_t max_bytes,
-                     std::string& out, std::string& error);
+                     std::string& out, std::string& error,
+                     unsigned sharing_retries = 0);
 // New file, flushed to disk; fails if the file exists.
 bool write_new_file(const std::filesystem::path& file, std::string_view bytes,
                     std::string& error);
@@ -79,7 +96,8 @@ bool ensure_plain_directory(const std::filesystem::path& path,
 bool remove_tree(const std::filesystem::path& path, std::string& error);
 // Renames the folder aside (<name>.retire-...) first, then deletes it: an
 // interrupted deletion never leaves a half folder under its own name.
-bool retire_folder(const std::filesystem::path& path, std::string& error);
+bool retire_folder(const std::filesystem::path& path, std::string& error,
+                   std::filesystem::path* moved = nullptr);
 inline constexpr std::wstring_view kRetiredMark = L".retire-";
 // Rename on the same volume; fails if the destination exists.
 bool rename_new(const std::filesystem::path& from,

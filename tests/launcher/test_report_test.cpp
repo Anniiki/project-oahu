@@ -3,6 +3,7 @@
 // --show, it prints the report of this computer for a check by hand; with
 // --log and a file, a real log as the launcher shows and shares it.
 
+#include "../../src/launcher/launch_diagnostic.hpp"
 #include "tdur/launcher/game_log.hpp"
 #include "tdur/launcher/platform.hpp"
 #include "tdur/launcher/player.hpp"
@@ -60,10 +61,71 @@ void test_parts() {
     const auto parsed_report = read_player_report(renderer, error);
     expect(parsed_report && parsed_report->renderer == "next-lost" &&
                holds(renderer_status("next-lost", true), "Automatique") &&
-               holds(session_summary(renderer), "device lost") &&
+               holds(session_summary(renderer), "graphics card stopped") &&
                holds(session_summary(renderer), "Automatic") &&
                renderer_status("unknown", false).empty(),
            "same reason in both languages and the shared report");
+    const auto cause = [](std::string detail) {
+        return session_summary(
+            R"({"command":"play","result":"ok","code":"played","details":{)" +
+            detail + "}}");
+    };
+    constexpr auto early =
+        R"("game_resumed":true,"play_ms":4210,"presented":false,"end_reason":"exit","exit_code":1)";
+    expect(!holds(cause(std::string(early) + R"(,"close_requested":true)"),
+                  "possible-original"),
+           "D1 close requested");
+    expect(!holds(cause(std::string(early) + R"(,"user_quit":true)"),
+                  "possible-original"),
+           "D1 user quit");
+    TestReport success;
+    success.version = "0.1.6";
+    success.launcher = {"OAHU-AVM file=dinput8.dll condition=missing",
+                        "stage start ok 35"};
+    expect(holds(write_test_report(success), "Code: OAHU-OK"),
+           "T7 successful start clears old failure");
+    expect(holds(cause(early), "possible-original-startup") &&
+               holds(cause(early), "4210 ms") &&
+               holds(cause(early), "no frame"),
+           "D1 early return without a frame");
+    expect(
+        !holds(
+            cause(
+                R"("game_resumed":true,"play_ms":4200,"end_reason":"exit","exit_code":1)"),
+            "possible-original") &&
+            !holds(
+                cause(
+                    R"("game_resumed":true,"play_ms":4200,"presented":true,"end_reason":"exit","exit_code":1)"),
+                "possible-original") &&
+            !holds(
+                cause(
+                    R"("game_resumed":true,"play_ms":60000,"presented":false,"end_reason":"exit","exit_code":1)"),
+                "possible-original"),
+        "D1 normal Quit, unknown frame and long session");
+    expect(
+        holds(cause(R"("exit_code":3221225794)"), "dll-initialization") &&
+            holds(cause(R"("exit_code":3221225595)"), "invalid-image") &&
+            holds(cause(R"("exit_code":3221225781)"), "missing-dependency") &&
+            holds(
+                session_summary(
+                    R"({"command":"play","result":"refused","code":"dll-refused","details":{}})"),
+                "library-refused"),
+        "D2 loader failures");
+    expect(
+        holds(cause(R"("end_reason":"hang-stopped")"), "game-hung") &&
+            holds(cause(R"("end_reason":"crash-dumped")"), "game-crashed") &&
+            !holds(cause(R"("end_reason":"crash-recovered")"), "game-crashed"),
+        "D3 game failure not masked by successful player report");
+    expect(
+        holds(cause(R"("first_frame_ms":27,"play_ms":2323,"presented":true)"),
+              "first frame 27 ms"),
+        "T3 first frame");
+    expect(
+        shareable_launcher_line("stage copy ok 12").empty() &&
+            shareable_launcher_line("stage prepare ok 137 FakeOwner").empty() &&
+            shareable_launcher_line("stage prepare ok 137") ==
+                "stage prepare ok 137",
+        "T3 typed stage");
     const auto session = session_summary(kSession);
     expect(session == "20261225-010203: alarm, startup-failed, end crash, "
                       "exit code 0xC0000005, observer-log-unreadable",
@@ -258,6 +320,9 @@ void test_file() {
                holds(empty, "(Shift+F9 in the game) ==\r\nnone"),
            "file: a root without any game");
 
+    expect(empty.starts_with("Problem: ") && holds(empty, "Code: OAHU-OK") &&
+               holds(empty, "Action: "),
+           "T7 summary comes first");
     fs::create_directories(report_folder(root), code);
     for (int i = 0; i < 14; ++i) {
         expect(write_new_file(report_folder(root) /
@@ -271,21 +336,80 @@ void test_file() {
     }
     fs::create_directories(log_folder(root), code);
     std::string said;
+    for (const auto& [message, code_name] :
+         {std::pair{"cannot start tdur_player.exe (error 225)",
+                    "OAHU-AV225 file=tdur_player.exe"},
+          std::pair{"cannot read dinput8.dll (error 226)",
+                    "OAHU-AV226 file=dinput8.dll"},
+          std::pair{"write tdur_dump_helper.exe.part (error 225)",
+                    "OAHU-AV225 file=tdur_dump_helper.exe"},
+          std::pair{"missing file in the package: dinput8.dll",
+                    "OAHU-AVM file=dinput8.dll"},
+          std::pair{"cannot open tdur_launcher.exe (error 2)",
+                    "OAHU-AVM file=tdur_launcher.exe"},
+          std::pair{"folder: missing file: dinput8.dll OAHU-AVR",
+                    "OAHU-AVR file=dinput8.dll"},
+          std::pair{"missing file: options.json", "OAHU-ERR file=options.json"},
+          std::pair{"folder: missing file: dinput8.dll.old",
+                    "OAHU-B2 file=unknown"},
+          std::pair{"folder: occupied dinput8.dll (error 32)",
+                    "OAHU-B3 file=dinput8.dll"}})
+        expect(classified_failure(message).starts_with(code_name), code_name);
+    TestReport past_report;
+    past_report.version = "0.1.5";
+    past_report.sessions.push_back("ok, OAHU-D1 stopped");
+    past_report.launcher.push_back(shareable_launcher_line(
+        R"(update not applied: cannot read C:\Users\FakeOwner\dinput8.dll.part (error 226))"));
+    const auto latest = write_test_report(past_report);
+    expect(holds(latest, "Code: OAHU-AV226") &&
+               holds(latest, "file=dinput8.dll") && !holds(latest, "FakeOwner"),
+           "update refusal over stale game exit");
+    expect(
+        holds(shareable_launcher_line("offline update skipped: missing file in "
+                                      "the package: tdur_observe_launch.exe"),
+              "OAHU-AVM file=tdur_observe_launch.exe"),
+        "offline missing program");
+    const auto probe =
+        R"(2026-12-27T20:00:00Z reopen refused: folder: missing file: dinput8.dll in C:\Users\FakeOwner\SecretPlace)";
+    auto private_line = shareable_launcher_line(probe);
+    expect(holds(private_line, "OAHU-AVM") &&
+               holds(private_line, "dinput8.dll") &&
+               !holds(private_line, "FakeOwner") &&
+               !holds(private_line, "SecretPlace") &&
+               shareable_launcher_line("unknown FakeOwner ABCD3-FAKE4-CODE0")
+                   .empty(),
+           "T4 only known file names and codes leave the launcher");
+    said += "2026-12-27T20:01:00Z reopen refused: unexpected file: FakeOwner "
+            "ABCD3-FAKE4-CODE0\n";
     for (int i = 0; i < 200; ++i)
         said += std::format("2026-12-27T20:00:00Z presence: line {}\n", i);
     for (int i = 10; i < 60; ++i)
         said += std::format("2026-12-27T20:00:{}Z presence: Discord not found; "
                             "trying again later\n",
                             i);
+    said += std::string(probe) +
+            "\n2026-12-27T20:01:00Z unknown FakeOwner ABCD3-FAKE4-CODE0\n";
     expect(
         write_new_file(log_folder(root) / L"lanceur-20261227.log", said, error),
         "launcher: fixture written");
+    auto env =
+        write_test_report(gather_test_report(root, "0.1.2", values, false));
+    expect(holds(env, "HDR: ") && holds(env, "Disk: ") &&
+               holds(env, "Antivirus: ") && holds(env, "Account: ") &&
+               holds(env, "Overlays: "),
+           "T5 explicit unknowns");
+    auto secret =
+        write_test_report(gather_test_report(root, "0.1.2", values, false));
+    expect(!holds(secret, "ABCD3-FAKE4-CODE0") && !holds(secret, "FakeOwner") &&
+               !holds(secret, "SecretPlace"),
+           "T privacy");
     const auto with_log = gather_test_report(root, "0.1.2", values, false);
     expect(with_log.launcher.size() == kReportedLauncher &&
-               with_log.launcher.back() ==
+               holds(with_log.launcher.back(), "OAHU-AVM") &&
+               with_log.launcher[kReportedLauncher - 2] ==
                    "2026-12-27T20:00:10Z presence: Discord not found; trying "
                    "again later (x50)" &&
-               holds(with_log.launcher[kReportedLauncher - 2], "line 199") &&
+               holds(with_log.launcher[kReportedLauncher - 3], "line 199") &&
                holds(write_test_report(with_log), "== Launcher ==\r\n"),
            "launcher: the last lines of its log");
     values.set("controls.glyphs", "xbox360");
@@ -368,6 +492,15 @@ void test_file() {
     std::string flaps = "tick=1 event=device-lost reason=1 path=\n"
                         "tick=2 event=device-lost reason=2 path=\n"
                         "tick=2 event=play-minute reason=fps=60.0 path=\n";
+    for (int i = 0; i < 17; ++i)
+        flaps +=
+            std::format("tick=2 event=d3d12-direct-long-frame n={} "
+                        "total_us=400000 pipeline_us=350000 error=0 path=\n",
+                        i);
+    for (int i = 0; i < 18; ++i)
+        flaps += std::format("tick=2 event=d3d12-direct-hitches images={} "
+                             "n=1 total_us=90000 error=0 path=\n",
+                             i);
     for (std::size_t i = 0; i < kReportedTrouble * 2; ++i)
         flaps += std::format("tick={} event=wheel-drive-{} reason=gate=0 "
                              "path=\n",
@@ -378,11 +511,17 @@ void test_file() {
                write_new_file(loose / L"observer.log", flaps, error),
            "trouble: fixture written");
     const auto flapped = gather_test_report(root, "0.1.2", values, false);
-    expect(flapped.log.size() == kReportedTrouble + 3 &&
+    expect(flapped.log.size() == kReportedTrouble + 3 + 32 &&
                holds(flapped.log.front(), "device-lost reason=1") &&
                holds(flapped.log.back(), "wheel-drive-on"),
            "trouble: never hidden by the wheel's lines");
     const auto listed = write_test_report(flapped);
+    expect(holds(listed, "d3d12-direct-long-frame n=16 total_us=400000 "
+                         "pipeline_us=350000") &&
+               !holds(listed, "d3d12-direct-long-frame n=0 ") &&
+               holds(listed, "d3d12-direct-hitches images=2 ") &&
+               !holds(listed, "d3d12-direct-hitches images=1 "),
+           "the latest 16 pauses have their own budget in the report");
     expect(flapped.earlier.size() == kReportedEarlier &&
                holds(flapped.earlier[0].game,
                      game_end_text(games[0].end, false)) &&

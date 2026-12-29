@@ -67,7 +67,7 @@ With `TDUR_D3D12_DIRECT=menus`, `HookCreateDevice` tries our device before D3D9O
 - `on_first_frame` (language and graphics seals) and `on_presented_frame` (physics context flush for graphics) are relayed through `presented`.
 - Screen modes offered to the game use factory hooks rather than device hooks.
 
-The `d3d12-direct-policies` creation line lists exclusions. They include `DisplayBackend` and `RenderParameters` (borderless window, exclusive mode, separate rendering window, immediate interval and frame cap, since our device presents on the game window at the game's `PresentationInterval`), window subclassing (cursor policy, window diagnostics) and device hooks (controller icons, resource metadata, frame profiling, `Reset` and `Present` instrumentation).
+The `d3d12-direct-policies` creation line lists exclusions. They include `DisplayBackend` and `RenderParameters` (borderless window, exclusive mode, separate rendering window and frame cap, since our device presents on the game window and waits for the screen, `DirectOptions::wait_for_screen`; without that option, at the game's `PresentationInterval`), window subclassing (cursor policy, window diagnostics) and device hooks (controller icons, resource metadata, frame profiling, `Reset` and `Present` instrumentation).
 
 ## Test outside the game with D3D9On12 as reference on WARP
 

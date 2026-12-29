@@ -5,7 +5,10 @@
 
 namespace tdur::launcher {
 struct DiscPage {
-    enum class Action { none, install, cancel, prepare };
+    enum class Action { none, install, cancel, prepare, preview };
+    void previewed(const disc::CopyPreview& preview);
+    std::string copy_note;
+    bool checking_copy = false;
     enum class View {
         setup,
         source,

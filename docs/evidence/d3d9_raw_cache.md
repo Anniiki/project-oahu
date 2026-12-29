@@ -21,3 +21,11 @@ Subtract values between two `d3d12-direct-cadence` lines for the same device for
 - A synthetic D3D9 scene uses a four-vertex default buffer without a host copy. A thousand consecutive draws produce three conversions, 192 bytes and one GPU read. A read-only lock followed by a draw leaves the counters unchanged. Rewriting red and drawing again gives 6, 384 and 2 respectively. The reference draws the final colour directly. UP draws with heap rotation are still tested separately.
 - WARP x64 with profiling passed 102 checks with nonzero method time. Hardware without profiling passed 104 x64 and 109 Win32 checks with no timed calls. No draw was rejected or skipped. Both hardware comparisons with D3D9On12 showed zero maximum difference. WARP mean differences were 0.1270 and 0.0042. Images were read back including the magenta area after rewriting. Each position 45 and 90 had the same hash across all six hardware outputs (30, 144, 1 000 Hz on x64 and Win32).
 - Over 200 frames of 2 000 ordinary draws without raw attributes, reference then direct medians were 1.179 and 1.675 ms on x64 and 2.353 and 7.381 ms on Win32 in this pass. Direct mode showed overhead. This benchmark measures neither cache benefit nor driving. The official game still needs measurement on an isolated copy.
+
+## Recent bytes, 28 December 2026
+
+A static buffer without a host copy left for the card as soon as it was unlocked. The first raw conversion then read it back, with one submission and one wait. The manager now keeps the last bytes written to these buffers, within `ResourcePolicy::recent_buffer_bytes` (zero by default, 32 MiB in the direct device), and evicts the oldest. The limit is a choice of this project. An evicted buffer keeps the former path, read back from the card.
+
+A first partial write leaves the rest at zero, like a new D3D12 resource. The counters are `recent_reads`, `recent_kib` and `recent_evictions` in `d3d12-direct-readbacks`. The first check above, one GPU read then two, now gives none.
+
+One session on an isolated copy, same route before and after: `raw_readbacks` goes from 1,085 to 0 and the total from 1,425 to 0, with 15.3 MiB kept and no eviction. The captures reviewed show no difference. In this pair of sessions, frames above 80 ms did not become fewer. No gain in regularity is claimed from it.

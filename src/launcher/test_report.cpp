@@ -1,4 +1,5 @@
 #include "tdur/launcher/test_report.hpp"
+#include "launch_diagnostic.hpp"
 
 #include "tdur/input/wheel_map.hpp"
 #include "tdur/launcher/json.hpp"
@@ -263,6 +264,23 @@ std::string session_summary(std::string_view report_json) {
         for (const auto& item : anomalies->items)
             if (const auto text = json::as_string(item); text && plain(*text))
                 out += ", " + std::string(*text);
+    std::string why;
+    if (const auto play = read_player_report(report_json, why)) {
+        if (play->play_ms)
+            out += std::format(", {} ms", *play->play_ms);
+        if (play->presented.has_value())
+            out += *play->presented ? ", frame confirmed" : ", no frame";
+        if (play->presented == true) {
+            const auto* tick = json::find(*details, "first_frame_ms");
+            const auto number = tick ? json::as_unsigned(*tick) : std::nullopt;
+            if (number && play->play_ms && *number <= *play->play_ms)
+                out += std::format(", first frame {} ms", *number);
+        }
+        if (play->dump.has_value())
+            out += *play->dump ? ", dump recorded" : ", no dump";
+        if (!play->diagnostic.empty())
+            out += ", OAHU-" + play->diagnostic + " " + play->explanation;
+    }
     return out;
 }
 
@@ -318,6 +336,8 @@ GameLog game_trouble(const fs::path& root, const PlayedSession& game,
     }
     std::size_t problems = 0;
     std::size_t minutes = 0;
+    std::size_t pauses = 0;
+    std::size_t hitches = 0;
     std::size_t wheel = 0;
     std::size_t display = static_cast<std::size_t>(
         std::ranges::count_if(log->lines, said_of_display));
@@ -325,6 +345,8 @@ GameLog game_trouble(const fs::path& root, const PlayedSession& game,
         if (said_of_display(*line)
                 ? display-- <= kReportedDisplay || line->problem
             : line->problem        ? problems++ < limit
+            : long_frame(*line)    ? pauses++ < 16
+            : short_hitches(*line) ? hitches++ < 16
             : played_minute(*line) ? minutes++ < limit
                                    : said_of_wheel(*line) && wheel++ < limit)
             trouble.lines.push_back(*line);
@@ -363,7 +385,31 @@ void add_game(TestReport& report, const PlayedSession& game,
 }
 
 std::string write_test_report(const TestReport& report) {
-    std::string out = "Project O'ahu test report\r\n"
+    std::string_view code = "OK";
+    for (auto it = report.launcher.rbegin(); it != report.launcher.rend();
+         ++it) {
+        if (it->starts_with("stage start ok ") ||
+            it->starts_with("stage verify ok ") ||
+            it->starts_with("stage update ok ") ||
+            it->starts_with("stage install ok ") ||
+            it->starts_with("stage prepare ok ") ||
+            it->starts_with("stage open ok "))
+            break;
+        if (it->starts_with("OAHU-")) {
+            code = std::string_view(*it).substr(0, it->find(' '));
+            break;
+        }
+    }
+    if (!code.starts_with("OAHU-AV") && !report.sessions.empty()) {
+        const std::string_view latest = report.sessions.front();
+        if (const auto i = latest.find(", OAHU-D");
+            i != std::string_view::npos) {
+            const auto tail = latest.substr(i + 2);
+            code = tail.substr(0, tail.find(' '));
+        }
+    }
+    std::string out = diagnostic_summary(code, report.version) +
+                      "Project O'ahu test report\r\n"
                       "Made on this computer at your request. Nothing was "
                       "sent: read it, then post it yourself.\r\n";
     out += "\r\nVersion: " + report.version + "\r\nMade at: " + report.made_at +
@@ -374,6 +420,13 @@ std::string write_test_report(const TestReport& report) {
         for (const auto& fact : list)
             out += fact.name + ": " + fact.value + "\r\n";
     };
+    out += report.installation;
+    std::string last = "unknown";
+    for (const auto& item : report.launcher) {
+        if (item.starts_with("stage ") && item.contains(" ok "))
+            last = item;
+    }
+    out += "Last successful step (ms): " + last + "\r\n";
     facts("Computer", report.computer);
     facts("Options", report.options);
     if (!report.wheel.empty()) {
@@ -435,6 +488,31 @@ std::vector<TestReport::Fact> read_computer() {
              std::format("{:.0f} GB", static_cast<double>(memory.ullTotalPhys) /
                                           (1024.0 * 1024.0 * 1024.0))});
     add_screens_and_cards(facts);
+    std::string hdr = "unknown";
+    UINT32 paths = 0, modes = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &paths, &modes) ==
+            ERROR_SUCCESS &&
+        paths && paths <= 64 && modes <= 256) {
+        std::vector<DISPLAYCONFIG_PATH_INFO> active(paths);
+        std::vector<DISPLAYCONFIG_MODE_INFO> details(modes);
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &paths, active.data(),
+                               &modes, details.data(),
+                               nullptr) == ERROR_SUCCESS) {
+            for (UINT32 index = 0; index < paths; ++index) {
+                DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO color{};
+                color.header.type =
+                    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+                color.header.size = sizeof(color);
+                color.header.adapterId = active[index].targetInfo.adapterId;
+                color.header.id = active[index].targetInfo.id;
+                if (DisplayConfigGetDeviceInfo(&color.header) == ERROR_SUCCESS)
+                    facts.push_back(
+                        {"Advanced color",
+                         color.advancedColorEnabled ? "enabled" : "disabled"});
+            }
+        }
+    }
+    facts.push_back({"HDR", hdr});
     const auto before = facts.size();
     add_controllers(facts);
     if (facts.size() == before)
@@ -476,37 +554,74 @@ std::string_view without_time(std::string_view line) {
 std::string shareable_launcher_line(std::string_view line) {
     while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
         line.remove_suffix(1);
-    // The payload holds the texts shown to the player's friends.
-    if (const auto sent = line.find("activity sent:");
-        sent != std::string_view::npos)
-        line = line.substr(0, sent + 13);
-    std::string refusal;
-    for (const std::string_view said :
-         {"Discord refused:", "Discord closed the connection:"})
-        if (const auto at = line.find(said);
-            refusal.empty() && at != std::string_view::npos)
-            refusal = discord_refusal(line, said, at);
-    if (!refusal.empty())
-        line = refusal;
-    // A folder has no sure end: all that follows is left out with it.
-    std::size_t cut = line.size();
-    for (const std::string_view mark : {"\\", ":/", "//"})
-        cut = std::min(cut, line.find(mark));
-    std::string out;
-    if (cut < line.size()) {
-        const auto start = line.rfind(' ', cut);
-        out = std::string(
-            line.substr(0, start == std::string_view::npos ? 0 : start));
-        out += " [folder]";
-    } else {
-        out = std::string(line);
+    const auto body = without_time(line);
+    if (body.starts_with("stage ")) {
+        const auto key = body.substr(6);
+        for (std::string_view step : {"open", "verify", "update", "prepare",
+                                      "start", "window", "install"}) {
+            if (!key.starts_with(step) || key.size() <= step.size())
+                continue;
+            const auto status = key.substr(step.size());
+            if (!status.starts_with(" ok ") && !status.starts_with(" failed "))
+                return {};
+            const auto ms = status.substr(status.starts_with(" ok ") ? 4 : 8);
+            if (ms.empty() || ms.size() > 11 ||
+                ms.find_first_not_of("0123456789") != ms.npos)
+                return {};
+            return std::string(body);
+        }
+        return {};
     }
-    if (out.size() > 300)
-        out.resize(300);
-    for (char& c : out)
-        if (c < 32 || c > 126)
-            c = '?';
-    return out;
+    if (body.starts_with("OAHU-C1 ") || body.starts_with("OAHU-C2 ") ||
+        body.starts_with("OAHU-C3 "))
+        return classified_failure(body);
+    if (body.starts_with("sharing error 32 ") ||
+        body.starts_with("sharing error 33 "))
+        return classified_failure("OAHU-B3 occupied " + std::string(body));
+    if (body.starts_with("update not applied:") ||
+        body.starts_with("offline update skipped:") ||
+        body.starts_with("restart failed:") ||
+        body.starts_with("session not started:") ||
+        body.starts_with("player check rejected:") ||
+        body.starts_with("reopen refused:") ||
+        body.starts_with("version refused:") ||
+        body.starts_with("self-check:") ||
+        body.starts_with("first installation refused:"))
+        return classified_failure(body);
+    if (body.starts_with("trial started, output "))
+        return "trial started, output [folder]";
+    for (const std::string_view verb :
+         {"started ", "installed ", "rolled back invalid trial to ",
+          "restoring verified version: "}) {
+        if (body.starts_with(verb) && parse_version(body.substr(verb.size())))
+            return std::string(body);
+    }
+    std::string prefix;
+    if (body.size() != line.size()) {
+        constexpr std::string_view pattern = "0000-00-00T00:00:00Z ";
+        for (std::size_t n = 0; n < pattern.size(); ++n)
+            if (pattern[n] == '0' ? (line[n] < '0' || line[n] > '9')
+                                  : line[n] != pattern[n])
+                return {};
+        prefix = line.substr(0, pattern.size());
+    }
+    auto payload = body;
+    if (payload.starts_with("presence: ")) {
+        prefix += "presence: ";
+        payload.remove_prefix(10);
+    }
+    if (payload.starts_with("activity sent:"))
+        return prefix + "activity sent:";
+    for (std::string_view verb :
+         {"Discord refused:", "Discord closed the connection:"})
+        if (payload.starts_with(verb))
+            return prefix + discord_refusal(payload, verb, 0);
+    if (payload == "Discord not found; trying again later" ||
+        (payload.starts_with("line ") && payload.size() <= 10 &&
+         payload.substr(5).find_first_not_of("0123456789") ==
+             std::string_view::npos))
+        return prefix + std::string(payload);
+    return {};
 }
 
 std::string game_log_missing(std::string_view error) {
@@ -518,8 +633,42 @@ TestReport gather_test_report(const fs::path& root, std::string version,
                               const OptionValues& values, bool game_running) {
     TestReport report;
     report.version = std::move(version);
+    report.installation = installation_facts(root);
     report.made_at = utc_timestamp();
     report.computer = read_computer();
+    ULARGE_INTEGER available{};
+    const auto type = GetDriveTypeW(root.root_path().c_str());
+    const auto free = type == DRIVE_FIXED || type == DRIVE_REMOVABLE;
+    report.computer.push_back(
+        {"Disk",
+         free && GetDiskFreeSpaceExW(root.c_str(), &available, nullptr, nullptr)
+             ? std::format("{} ({} MiB free)",
+                           type == DRIVE_FIXED ? "fixed" : "removable",
+                           available.QuadPart >> 20)
+             : "unknown"});
+    HANDLE token = nullptr;
+    std::string account = "unknown";
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        TOKEN_ELEVATION elevation{};
+        DWORD size = 0;
+        if (GetTokenInformation(token, TokenElevation, &elevation,
+                                sizeof(elevation), &size))
+            account = elevation.TokenIsElevated ? "elevated" : "not elevated";
+        CloseHandle(token);
+    }
+    report.computer.push_back({"Account", account});
+    for (const auto* name : {"Antivirus", "Overlays"})
+        report.computer.push_back({name, "unknown"});
+    wchar_t system[MAX_PATH]{};
+    const auto length = GetSystemDirectoryW(system, MAX_PATH);
+    for (const auto* dll : {"d3d9.dll", "d3d12.dll", "d3dcompiler_47.dll",
+                            "xinput1_4.dll", "vcruntime140.dll"}) {
+        std::string result = "unknown";
+        if (length && length < MAX_PATH)
+            result = is_plain_file(fs::path(system) / widen(dll)) ? "present"
+                                                                  : "not found";
+        report.computer.push_back({std::string("System32 ") + dll, result});
+    }
     for (const auto& option : option_table()) {
         const auto value = values.stored(option);
         report.options.push_back(

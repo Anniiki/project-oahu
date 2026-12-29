@@ -18,6 +18,7 @@
 #include <atomic>
 #include <bit>
 #include <cfloat>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -29,6 +30,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -708,6 +710,9 @@ class GpuTimer {
 struct FrameCensus {
     CensusBlock block;
     WaitCensus waits;
+    LongFrames stalls;
+    ProducerSpan producer;
+    LARGE_INTEGER last_return{};
     FrameParts parts;
     std::int64_t begin_ticks{}, flush_ticks{};
     std::uint64_t last_resource_us{}, last_pipeline_us{};
@@ -913,6 +918,13 @@ class Surface final : public ResourceBase<IDirect3DSurface9> {
     UINT level_ = 0;
     UINT face_ = 0;
 };
+
+// The screen refreshes a frame waits for. With zero, DXGI may tear the image.
+[[nodiscard]] UINT sync_interval(UINT asked, bool wait_for_screen) noexcept {
+    if (asked == D3DPRESENT_INTERVAL_IMMEDIATE)
+        return wait_for_screen ? 1U : 0U;
+    return asked == D3DPRESENT_INTERVAL_TWO ? 2U : 1U;
+}
 
 // Shared part of 2D and cube textures.
 template <class I> class TextureBase : public ResourceBase<I> {
@@ -1280,6 +1292,16 @@ class Declaration final : public ChildBase<IDirect3DVertexDeclaration9> {
     UINT streams_ = 0;
 };
 
+// A per-sample cutout on its way: written by the compiling thread until
+// `done`, read by the rendering thread after.
+struct AlphaJob {
+    std::vector<std::uint32_t> tokens;
+    bool fixed = false;
+    std::uint16_t shadows = 0;
+    std::vector<std::byte> code; // empty: refused
+    std::atomic<bool> done{false};
+};
+
 // What a draw needs of a program; its tokens, digest and DXIL variants.
 struct ProgramData {
     std::vector<std::uint32_t> tokens;
@@ -1289,15 +1311,16 @@ struct ProgramData {
     std::array<std::uint8_t, 16> sampler_types{};
     std::vector<std::pair<std::uint8_t, std::uint8_t>> inputs; // vertex
     std::map<std::uint32_t, std::vector<std::byte>> shadow_dxil;
+    std::map<std::uint32_t, std::shared_ptr<AlphaJob>> alpha_jobs;
     std::array<std::vector<std::byte>, 3> dxil;
     std::array<std::uint8_t, 3> state{}; // 0 not tried, 1 loaded, 2 refused
 };
 
-// Lab only. Use the same alpha comparison, sampler kinds and shadow
+// Use the same alpha comparison, sampler kinds and shadow
 // macros. Do not write to the prepared program store or the driver library.
-std::vector<std::byte> compile_alpha_samples(const ProgramData& program,
-                                             bool fixed,
-                                             std::uint16_t shadows) {
+std::vector<std::byte>
+compile_alpha_samples(std::span<const std::uint32_t> tokens, bool fixed,
+                      std::uint16_t shadows) {
     std::string source;
     const char* entry = "main";
     if (fixed) {
@@ -1318,7 +1341,7 @@ float4 psSamples(SampleVarying i) : SV_Target0 {
 )";
         entry = "psSamples";
     } else {
-        const auto parsed = sm2::parse_program(program.tokens);
+        const auto parsed = sm2::parse_program(tokens);
         if (!parsed)
             return {};
         auto translated = sm2::translate_to_hlsl(*parsed, true);
@@ -1345,6 +1368,66 @@ float4 psSamples(SampleVarying i) : SV_Target0 {
     const auto* bytes = static_cast<const std::byte*>(code->GetBufferPointer());
     return {bytes, bytes + code->GetBufferSize()};
 }
+
+// One program takes several milliseconds: on the rendering thread, a road
+// with new vegetation held the image for hundreds. The thread starts at the
+// first request and touches only its jobs.
+class AlphaCompiler {
+  public:
+    AlphaCompiler() = default;
+    AlphaCompiler(const AlphaCompiler&) = delete;
+    AlphaCompiler& operator=(const AlphaCompiler&) = delete;
+    ~AlphaCompiler() {
+        {
+            std::lock_guard lock(guard_);
+            stop_ = true;
+        }
+        wake_.notify_one();
+        if (thread_.joinable())
+            thread_.join(); // at most the program being compiled
+    }
+    // Throws like the containers and the thread: the caller then refuses.
+    void submit(std::shared_ptr<AlphaJob> job) {
+        if (!thread_.joinable())
+            thread_ = std::thread([this] { run(); });
+        {
+            std::lock_guard lock(guard_);
+            jobs_.push_back(std::move(job));
+        }
+        wake_.notify_one();
+    }
+
+  private:
+    void run() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        for (;;) {
+            std::shared_ptr<AlphaJob> job;
+            {
+                std::unique_lock lock(guard_);
+                wake_.wait(lock, [this] { return stop_ || !jobs_.empty(); });
+                if (stop_)
+                    return;
+                job = std::move(jobs_.front());
+                jobs_.pop_front();
+            }
+            if (job.use_count() == 1)
+                continue; // its program is gone: nobody waits for it
+            try {
+                job->code = compile_alpha_samples(job->tokens, job->fixed,
+                                                  job->shadows);
+            } catch (const std::exception&) {
+                job->code.clear();
+            }
+            job->done.store(true, std::memory_order_release);
+        }
+    }
+
+    std::mutex guard_;
+    std::condition_variable wake_;
+    std::deque<std::shared_ptr<AlphaJob>> jobs_;
+    bool stop_ = false;
+    std::thread thread_;
+};
 
 template <class I> class Shader final : public ChildBase<I> {
   public:
@@ -1664,6 +1747,8 @@ class Device final : public IDirect3DDevice9 {
     HRESULT lock_image(Image& image, UINT level, UINT face,
                        D3DLOCKED_RECT* locked, const RECT* rect, DWORD flags);
     HRESULT unlock_image(Image& image, UINT level, UINT face);
+    void store_texture(res::Texture& texture, UINT level,
+                       std::span<const std::byte> snapshot);
     // A refusal of the resource layer: counted under its name, D3D9 code given
     // back to the caller.
     HRESULT resource_refusal(const char* what, const res::ResError& error);
@@ -2402,7 +2487,7 @@ class Device final : public IDirect3DDevice9 {
         return queue_ && !queue_->on_consumer() ? queue_.get() : nullptr;
     }
     void settle(const char* from);
-    void present_queued();
+    void present_queued(ProducerSpan producer);
     [[nodiscard]] const DirectOptions& options() const { return options_; }
     [[nodiscard]] bool usable() const { return lost_ == Lost::none; }
     [[nodiscard]] bool recording() const { return recording_ != nullptr; }
@@ -2651,6 +2736,7 @@ class Device final : public IDirect3DDevice9 {
     DWORD behavior_;
     DirectOptions options_;
     bool alpha_samples_ = false;
+    AlphaCompiler alpha_compiler_;
     bool multithreaded_;
     std::recursive_mutex mutex_;
     D3DPRESENT_PARAMETERS params_{};
@@ -3709,8 +3795,23 @@ template <class I> TextureBase<I>::~TextureBase() {
 template <class I>
 HRESULT TextureBase<I>::lock(UINT level, UINT face, D3DLOCKED_RECT* locked,
                              const RECT* rect, DWORD flags) {
-    Device::Guard guard(this->device_);
     Image& i = *image_;
+    // Complete ordinary writes only. A second lock, including one via
+    // GetSurfaceLevel, takes the usual named refusal after settling.
+    if (locked && !rect && face == 0 && i.pool == D3DPOOL_MANAGED && i.tex &&
+        i.usage == 0 && (flags == 0 || flags == D3DLOCK_NOSYSLOCK)) {
+        if (auto* queue = this->device_->queue();
+            queue && this->device_->usable()) {
+            // Same headroom as ThreadedDevice::fits.
+            const auto view = i.tex->front_lock(level, queue->largest() - 256);
+            if (view.bits) {
+                locked->Pitch = static_cast<INT>(view.row_pitch);
+                locked->pBits = view.bits;
+                return D3D_OK;
+            }
+        }
+    }
+    Device::Guard guard(this->device_);
     if (locked == nullptr || level >= i.levels || face >= i.faces) {
         return D3DERR_INVALIDCALL;
     }
@@ -3718,8 +3819,26 @@ HRESULT TextureBase<I>::lock(UINT level, UINT face, D3DLOCKED_RECT* locked,
 }
 
 template <class I> HRESULT TextureBase<I>::unlock(UINT level, UINT face) {
-    Device::Guard guard(this->device_);
     Image& i = *image_;
+    if (auto* queue = this->device_->queue();
+        queue && face == 0 && i.pool == D3DPOOL_MANAGED && i.tex &&
+        this->device_->usable()) {
+        const auto source = i.tex->front_unlock(level);
+        if (!source.empty()) {
+            // Last Release is ordered after this command. No producer
+            // pointer into the shadow is ever handed to the consumer.
+            auto* at = queue->push(
+                [texture = i.tex.get(), level,
+                 bytes = source.size()](void* context, std::byte* data) {
+                    static_cast<Device*>(context)->store_texture(
+                        *texture, level, {data, bytes});
+                },
+                source.size());
+            std::memcpy(at, source.data(), source.size());
+            return D3D_OK;
+        }
+    }
+    Device::Guard guard(this->device_);
     if (level >= i.levels || face >= i.faces) {
         return D3DERR_INVALIDCALL;
     }
@@ -3748,7 +3867,12 @@ HRESULT TextureBase<I>::level_desc(UINT level, D3DSURFACE_DESC* desc) const {
 template <class I, class Desc>
 HRESULT STDMETHODCALLTYPE Buffer<I, Desc>::Lock(UINT offset, UINT size,
                                                 void** out, DWORD flags) {
-    if (out != nullptr && this->device_->queue() != nullptr) {
+    if (auto* queue = this->device_->queue(); out && queue) {
+        if (std::byte* const first = data_->front_initial(
+                offset, size, flags, queue->largest() - 256)) {
+            *out = first;
+            return D3D_OK;
+        }
         if (std::byte* const bits = data_->front_lock(offset, size, flags)) {
             *out = bits;
             return D3D_OK;
@@ -3781,8 +3905,10 @@ HRESULT STDMETHODCALLTYPE Buffer<I, Desc>::Unlock() {
         if (const auto range = data_->front_range(); range.data != nullptr) {
             if (range.write) {
                 std::byte* const at = queue->push(
-                    [this, offset = range.offset,
+                    [this, offset = range.offset, first = data_->initial_lock(),
                      size = range.size](void*, std::byte* data) {
+                        if (first)
+                            ++this->device_->stats().front_static_fills;
                         raw_cache.invalidate();
                         if (auto stored =
                                 data_->front_store(offset, size, data);
@@ -3981,6 +4107,20 @@ HRESULT VolumeTexture::LockBox(UINT level, D3DLOCKED_BOX* out,
     return D3D_OK;
 }
 
+void Device::store_texture(res::Texture& texture, UINT level,
+                           std::span<const std::byte> snapshot) {
+    stats_.front_texture_bytes += snapshot.size();
+    stats_.front_texture_max =
+        std::max<std::uint64_t>(stats_.front_texture_max, snapshot.size());
+    const auto done = texture.front_store(level, snapshot);
+    touch_states();
+    if (!done) {
+        (void)resource_refusal("UnlockRect", done.error());
+        return;
+    }
+    ++stats_.front_texture_writes;
+}
+
 HRESULT Device::unlock_image(Image& image, UINT level, UINT face) {
     if (!image.tex) {
         return D3DERR_INVALIDCALL;
@@ -4021,6 +4161,15 @@ void Device::removed(HRESULT reason) {
     finish_draws();
     lost_ = Lost::removed;
     log("d3d12-direct-device-removed", hr_text(reason));
+    log("d3d12-direct-removal-context",
+        std::format("presents={} interval={} size={}x{} flushes={}",
+                    stats_.presents, sync_interval_, params_.BackBufferWidth,
+                    params_.BackBufferHeight, stats_.flushes));
+    for (const auto& line : core_->removal_report())
+        log("d3d12-direct-removal-work", line);
+    // Lost while it is created: the host takes its other renderer instead.
+    if (initialized_ && options_.lost)
+        options_.lost(window_, reason, options_.context);
 }
 
 bool Device::initialize(D3DPRESENT_PARAMETERS& p, std::string& reason) {
@@ -4061,13 +4210,13 @@ bool Device::initialize(D3DPRESENT_PARAMETERS& p, std::string& reason) {
     }
     p.BackBufferCount = 1;
     params_ = p;
-    sync_interval_ = p.PresentationInterval == D3DPRESENT_INTERVAL_IMMEDIATE
-                         ? 0U
-                     : p.PresentationInterval == D3DPRESENT_INTERVAL_TWO ? 2U
-                                                                         : 1U;
+    sync_interval_ =
+        sync_interval(p.PresentationInterval, options_.wait_for_screen);
 
-    auto created = core::CoreDevice::create(
-        {.warp = options_.warp, .debug_layer = options_.debug_layer});
+    auto created =
+        core::CoreDevice::create({.warp = options_.warp,
+                                  .debug_layer = options_.debug_layer,
+                                  .post_mortem = options_.post_mortem});
     if (!created) {
         reason = "D3D12 device " + core::describe(created.error());
         return false;
@@ -4113,6 +4262,8 @@ bool Device::initialize(D3DPRESENT_PARAMETERS& p, std::string& reason) {
         // The game opens the same three static buffers at each
         // frame, for a few vertices.
         policy.kept_buffer_bytes = 64ULL << 20;
+        policy.recent_buffer_bytes = 32ULL << 20;
+        policy.shared_buffer_bytes = 2ULL << 20;
         policy.front_copy_bytes = 16ULL << 20;
         auto resources = res::ResourceManager::create(*core_, *port_, policy);
         if (!resources) {
@@ -4123,6 +4274,10 @@ bool Device::initialize(D3DPRESENT_PARAMETERS& p, std::string& reason) {
     }
     census_ = std::make_unique<FrameCensus>();
     QueryPerformanceFrequency(&census_->frequency);
+    wchar_t every[2]{};
+    census_->stalls.every_hitch =
+        GetEnvironmentVariableW(L"TDUR_D3D12_PRODUCER_CENSUS", every, 2) == 1 &&
+        every[0] == L'1';
     timing_ = options_.measure_methods;
     if (options_.route_profile) {
         if (!census_->per_list.init(d, core_->queue())) {
@@ -4378,11 +4533,12 @@ Device::~Device() {
         const auto& ledger = resources_->ledger();
         const auto summary = std::format(
             "mapped_peak_kib={} video_peak_mib={} readbacks={} "
-            "transit_submits={} pool_waits={} renames={} refusals={}",
+            "transit_submits={} pool_waits={} renames={} refusals={} "
+            "front_texture_writes={}",
             ledger.peak_total() / 1024, resources_->stats().video_peak >> 20,
             resources_->stats().readbacks, resources_->stats().transit_submits,
             resources_->stats().pool_waits, resources_->stats().renames,
-            resources_->refusals().total());
+            resources_->refusals().total(), stats_.front_texture_writes);
         resources_.reset();
         // No memory left to the GPU at closing.
         log("d3d12-direct-resources-closed",
@@ -4989,10 +5145,11 @@ Device::upload_alloc(std::uint64_t size, std::uint64_t alignment,
     return *span;
 }
 
-void Device::present_queued() {
+void Device::present_queued(ProducerSpan producer) {
     PresentOutcome outcome;
     try {
         Guard guard(this, false);
+        census_->producer = producer;
         (void)present_locked(nullptr, nullptr, nullptr, nullptr, outcome);
     } catch (...) {
         outcome = {}; // counted below all the same: the game waits for it
@@ -5045,7 +5202,15 @@ HRESULT Device::present_frame(const RECT* source, const RECT* dest, HWND window,
         // The frame census separates Present (including pacing) from
         // the time spent recording the other calls.
         Guard guard(this, false);
+        if (!queue_ && options_.log) {
+            LARGE_INTEGER now{};
+            QueryPerformanceCounter(&now);
+            const auto prior = census_->last_return.QuadPart;
+            census_->producer.game = prior ? now.QuadPart - prior : 0;
+        }
         result = present_locked(source, dest, window, dirty, outcome);
+        if (!queue_ && options_.log)
+            QueryPerformanceCounter(&census_->last_return);
     }
     // Outside the device lock: the host's frame policies.
     if (outcome.shown && options_.presented != nullptr) {
@@ -5250,11 +5415,29 @@ void Device::log_readbacks() {
     text += std::format(" kept_buffers={} kept_kib={}",
                         resources_->stats().buffers_kept,
                         resources_->stats().buffer_bytes_kept >> 10);
+    text += std::format(" shared_buffers={} shared_pages={} shared_kib={}",
+                        resources_->stats().shared_buffers,
+                        resources_->stats().shared_pages,
+                        resources_->stats().shared_bytes >> 10);
+    text += std::format(" recent_reads={} recent_kib={} recent_evictions={}",
+                        resources_->stats().recent_reads,
+                        resources_->stats().recent_bytes >> 10,
+                        resources_->stats().recent_evictions);
     if (queue_) {
+        text += std::format(
+            " static_created={} static_fallback={} static_fills={} "
+            "static_open_bytes={}",
+            stats_.front_static_created, stats_.front_static_fallback,
+            stats_.front_static_fills, resources_->initial_bytes());
         text += std::format(" front_buffers={} front_kib={} front_writes={}",
                             resources_->stats().front_copies,
                             resources_->stats().front_bytes >> 10,
                             resources_->stats().front_writes);
+        text +=
+            std::format(" front_texture_writes={} front_texture_bytes={}"
+                        " front_texture_max={}",
+                        stats_.front_texture_writes, stats_.front_texture_bytes,
+                        stats_.front_texture_max);
     }
     log("d3d12-direct-readbacks", text);
     if (!pso_cache_ || !options_.warm_pipelines || warm_logged_) {
@@ -5431,6 +5614,25 @@ void Device::census_frame(double interval_us) {
     const auto frequency = c.frequency;
     const auto ticks = stats_.method_ticks - c.frame_ticks;
     c.frame_ticks = stats_.method_ticks;
+    const auto& load = resources_->stats();
+    const StallTotals totals{core_->fence_wait_ticks(), load.texture_ticks,
+                             load.buffer_ticks,
+                             queue_ ? queue_->idle_ticks() : 0};
+    if (options_.log) {
+        try {
+            const auto line =
+                c.stalls.sample(interval_us, 1e6 / double(c.frequency.QuadPart),
+                                c.parts, totals, c.producer, queue_ != nullptr);
+            if (!line.empty())
+                log("d3d12-direct-long-frame", line);
+            const auto hitches = c.stalls.minute();
+            if (!hitches.empty())
+                log("d3d12-direct-hitches", hitches);
+        } catch (...) {
+            // Diagnostics must not turn a successful Present into a lost
+            // device.
+        }
+    }
     c.waits.add(interval_us, c.parts);
     c.block.add_frame(interval_us, stats_.draws - c.frame_draws,
                       GetForegroundWindow() == window_,
@@ -5575,10 +5777,8 @@ HRESULT Device::reset_device(D3DPRESENT_PARAMETERS* p) {
         }
     }
     params_ = *p;
-    sync_interval_ = p->PresentationInterval == D3DPRESENT_INTERVAL_IMMEDIATE
-                         ? 0U
-                     : p->PresentationInterval == D3DPRESENT_INTERVAL_TWO ? 2U
-                                                                          : 1U;
+    sync_interval_ =
+        sync_interval(p->PresentationInterval, options_.wait_for_screen);
     if (std::exchange(fail_next_reset_, false)) {
         log("d3d12-direct-reset-failed", "injected by the trial");
         return D3DERR_DEVICELOST;
@@ -7560,20 +7760,39 @@ std::expected<void, std::string> Device::bind_pipeline(const DrawShape& shape) {
     if (bound_.alpha_candidate) {
         constexpr auto sampled = core::ProgramVariant::alpha_samples;
         const auto id = (std::uint32_t(shadows) << 8) | std::uint32_t(sampled);
-        auto [it, first] = pp.shadow_dxil.try_emplace(id);
-        if (first) {
+        auto it = pp.shadow_dxil.find(id);
+        if (it == pp.shadow_dxil.end()) {
+            const bool fail = options_.warp && options_.warp_fail_alpha_samples;
+            std::optional<std::vector<std::byte>> code;
             try {
-                if (!options_.warp || !options_.warp_fail_alpha_samples)
-                    it->second = compile_alpha_samples(pp, fixed, shadows);
+                if (fail) {
+                    code.emplace();
+                } else if (!options_.alpha_samples_async) {
+                    code = compile_alpha_samples(pp.tokens, fixed, shadows);
+                } else if (auto& job = pp.alpha_jobs[id]; !job) {
+                    auto asked = std::make_shared<AlphaJob>();
+                    asked->tokens = pp.tokens;
+                    asked->fixed = fixed;
+                    asked->shadows = shadows;
+                    alpha_compiler_.submit(asked);
+                    job = std::move(asked);
+                } else if (job->done.load(std::memory_order_acquire)) {
+                    code = std::move(job->code);
+                }
             } catch (const std::exception&) {
                 // Empty also remembers a failed translation or allocation.
+                code.emplace();
             }
-            if (it->second.empty())
-                log("d3d12-direct-alpha-fallback", "reason=compile");
-            else
-                ++stats_.variants_loaded;
+            if (code) {
+                pp.alpha_jobs.erase(id);
+                it = pp.shadow_dxil.emplace(id, std::move(*code)).first;
+                if (it->second.empty())
+                    log("d3d12-direct-alpha-fallback", "reason=compile");
+                else
+                    ++stats_.variants_loaded;
+            }
         }
-        if (!it->second.empty())
+        if (it != pp.shadow_dxil.end() && !it->second.empty())
             sample_code = &it->second;
     }
     const auto selected =

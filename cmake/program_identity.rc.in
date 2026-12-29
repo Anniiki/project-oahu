@@ -1,0 +1,29 @@
+#pragma code_page(65001)
+LANGUAGE 9, 1
+1 VERSIONINFO
+ FILEVERSION @oahu_numbers@
+ PRODUCTVERSION @oahu_numbers@
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0
+ FILEOS 0x40004L
+ FILETYPE @file_kind@
+ FILESUBTYPE 0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Project Oʻahu\0"
+            VALUE "ProductName", "Project Oʻahu\0"
+            VALUE "FileDescription", "Project Oʻahu unofficial mod - @description@\0"
+            VALUE "FileVersion", "@oahu_version@\0"
+            VALUE "ProductVersion", "@oahu_version@\0"
+            VALUE "InternalName", "@filename@\0"
+            VALUE "OriginalFilename", "@filename@\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

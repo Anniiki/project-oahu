@@ -22,6 +22,13 @@ inline std::string renderer_status(std::string_view code, bool french,
                    : translated(
                          locale,
                          "Direct rendering interrupted. One retry remains."));
+    if (code == "lost-once")
+        return std::string(
+            french ? "La carte graphique s'est bloquée. Le rendu direct reste "
+                     "actif, avec un relevé."
+                   : translated(locale,
+                                "The graphics card stopped responding. Direct "
+                                "rendering stays on, with a report."));
     if (code == "retry")
         return std::string(french
                                ? "Nouvel essai au prochain lancement."
@@ -54,7 +61,7 @@ inline std::string renderer_status(std::string_view code, bool french,
         {"interrupted", "interruption précoce", "early interruption"},
         {"crash", "plantage", "crash"},
         {"hang", "blocage", "hang"},
-        {"lost", "carte déconnectée", "device lost"},
+        {"lost", "carte graphique bloquée", "graphics card stopped"},
         {"refused", "appel graphique refusé", "graphics call rejected"},
         {"no-frame", "aucune image directe", "no direct frame"},
         {"journal", "journal incomplet", "incomplete log"}};

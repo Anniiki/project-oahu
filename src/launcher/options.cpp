@@ -362,11 +362,10 @@ const OptionSpec kOptions[] = {
     {"display.frame_cap",
      Section::graphics,
      {"Plafond d'images", "Frame cap"},
-     {"Limite le nombre d'images par seconde. Choisissez « Écran VRR » avec "
-      "FreeSync, G-SYNC ou Adaptive-Sync : 3 images sous la fréquence de "
-      "l'écran.",
-      "Limits the number of frames per second. Choose \"VRR display\" with "
-      "FreeSync, G-SYNC or Adaptive-Sync: 3 frames below the refresh rate."},
+     {"Même avec « Sans plafond » ou une limite plus haute, le jeu ne dépasse "
+      "pas la fréquence de l'écran. Le mode VRR reste 3 images/s en dessous.",
+      "Even with Uncapped or a higher limit, the game stays within your "
+      "display's refresh rate. VRR caps it 3 fps below that rate."},
      kFrameCap,
      "refresh",
      kWithFrameCap,

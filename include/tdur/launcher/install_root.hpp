@@ -56,6 +56,10 @@ RootRefusal check_install_root(const RootCandidate& candidate,
                                std::uint64_t required_bytes);
 
 RootCandidate root_facts(const std::filesystem::path& path);
+bool interrupted_setup(const std::filesystem::path& path);
+// Read-only shortcut diagnosis. This does not authorise installation.
+bool only_progress_remains(const std::filesystem::path& path);
+bool kept_progress_only(const std::filesystem::path& path);
 RootRefusal check_new_root(const RootCandidate& candidate,
                            const std::filesystem::path& game,
                            const std::filesystem::path& documents,

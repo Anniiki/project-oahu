@@ -31,6 +31,8 @@ eye. One computer only, with an AMD card.
   waiting. The others first wait for the queue to drain, then run on the game
   thread with the rendering thread at rest.
 - The game runs at most one frame ahead.
+- A full write of a level of a managed 2D texture follows in the queue with its
+  bytes, instead of waiting for the renderer (28 December 2026). See below.
 - Dynamic buffer locked with `DISCARD` or `NOOVERWRITE`: the game writes
   directly into the next version; the renderer adopts it in order.
 - Rewritten static buffer (at most 1 MiB): starting from the third write lock,
@@ -84,3 +86,19 @@ duration, then the six methods that cause the longest waits
 `LockVideo` (without copy), `LockSystem`, and for a dynamic buffer the cause:
 `LockFirst`, `LockPlain` (no hint), `LockRoom` (pool budget reached),
 `LockBounds`.
+
+## Texture writes without waiting
+
+The game thread may write a whole level of a managed 2D texture while the
+renderer still draws. The bytes are copied into the queue when the level is
+unlocked, and uploaded in their turn, between the draws made before and after.
+
+- Accepted: a whole level, no rectangle, no other flag than `NOSYSLOCK`, on a
+  managed 2D texture. Everything else waits as before: other pools, cubes,
+  volumes, reads, partial rectangles, and a level of more than 2,096,896 bytes.
+- A second lock of the same level is refused, as before.
+- `Reset` and the destruction of the device empty the queue first.
+- `d3d12-direct-readbacks` gives the uploads (`front_texture_writes`), their
+  bytes and the largest one. The count of bytes is not the memory in use.
+
+This is a policy of this project, not a routine of the game.

@@ -90,6 +90,8 @@ class CallQueue {
         return GetCurrentThreadId() ==
                consumer_.load(std::memory_order_relaxed);
     }
+    // Consumer only, between calls, while waiting for work.
+    [[nodiscard]] std::int64_t idle_ticks() const { return idle_ticks_; }
     // The consumer still runs: false when the process ended its threads.
     [[nodiscard]] bool alive() const;
     // Queued calls ended by an exception.
@@ -138,6 +140,7 @@ class CallQueue {
     std::atomic<bool> consumer_sleeps_{false};
     alignas(64) std::atomic<bool> producer_sleeps_{false};
     std::atomic<DWORD> consumer_{0};
+    std::int64_t idle_ticks_{};
     std::atomic<std::uint32_t> thrown_{0};
     std::thread thread_; // last: starts once the rest is ready
 };

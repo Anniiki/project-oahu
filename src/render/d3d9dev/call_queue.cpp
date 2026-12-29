@@ -190,7 +190,14 @@ void CallQueue::run() {
                 consumer_sleeps_.store(false, std::memory_order_seq_cst);
                 break;
             }
+            LARGE_INTEGER before{}, after{};
+            if (context_)
+                QueryPerformanceCounter(&before);
             WaitForSingleObject(work_, INFINITE);
+            if (context_) {
+                QueryPerformanceCounter(&after);
+                idle_ticks_ += after.QuadPart - before.QuadPart;
+            }
             end = published_.load(std::memory_order_seq_cst);
         }
         while (read != end) {

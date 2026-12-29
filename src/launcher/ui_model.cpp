@@ -7,6 +7,45 @@
 #include <iterator>
 
 namespace tdur::launcher {
+
+void WindowRedraw::drawn(bool occluded) {
+    pending_ = occluded;
+    retried_ = false;
+}
+
+void WindowRedraw::failed() {
+    pending_ = !retried_;
+    retried_ = true;
+}
+
+bool WindowRedraw::poll(bool still_occluded) {
+    if (!pending_ || still_occluded)
+        return false;
+    pending_ = false;
+    return true;
+}
+
+bool WindowRedraw::display_returned(unsigned status) {
+    if (status != 1 && status != 2) // MONITOR_DISPLAY_STATE: on or dimmed
+        return false;
+    retried_ = false; // a failed target gets its retry again
+    return true;
+}
+
+WindowSpan fit_dpi_span(long first, long last, long work_first,
+                        long work_last) {
+    const auto room = work_last - work_first;
+    if (room > 0 && last - first > room)
+        return {work_first, room};
+    return {first, last - first};
+}
+
+PageFit fit_page(float width, float height) {
+    if (width <= 0 || height <= 0)
+        return {};
+    return {std::min({1.0f, width / kMinimumWidth, height / kMinimumHeight})};
+}
+
 namespace {
 
 constexpr Text kPlay{"Jouer", "Play"};
@@ -79,13 +118,8 @@ constexpr Text kUninstallExplained{
     "Project Oʻahu, its game copy, its shortcuts and its Windows entry will be "
     "removed. The uninstallation touches neither your original game nor your "
     "original saves."};
-constexpr Text kProgressKept{
-    "Progression faite avec Project Oʻahu : gardée. Choisir pour la supprimer.",
-    "Progress made with Project Oʻahu: kept. Select to remove it."};
-constexpr Text kProgressRemoved{
-    "Progression faite avec Project Oʻahu : supprimée. Choisir pour la "
-    "garder.",
-    "Progress made with Project Oʻahu: removed. Select to keep it."};
+constexpr Text kPurgeProgress{"Tout effacer, progression comprise",
+                              "Remove everything, including progress"};
 constexpr Text kUninstallButton{"Désinstaller Project Oʻahu",
                                 "Uninstall Project Oʻahu"};
 constexpr Text kCancel{"Annuler", "Cancel"};
@@ -438,9 +472,7 @@ std::vector<Row> rows_of(const UiState& state) {
         switch (state.uninstall) {
         case UninstallPhase::confirm:
             rows.push_back({RowKind::text, nullptr, kUninstallExplained});
-            rows.push_back(
-                {RowKind::purge_progress, nullptr,
-                 state.purge_progress ? kProgressRemoved : kProgressKept});
+            rows.push_back({RowKind::purge_progress, nullptr, kPurgeProgress});
             rows.push_back({RowKind::uninstall, nullptr, kUninstallButton});
             rows.push_back({RowKind::close, nullptr, kCancel});
             break;
@@ -755,6 +787,9 @@ std::string player_refusal_en(std::string_view code, Language locale) {
         reason = "The game folder contains links.";
     else if (code == "game-running")
         reason = "Close the game and try again.";
+    else if (code == "windows-too-old")
+        reason = "This Windows lacks a part the game needs. Install the "
+                 "Windows updates, then try again.";
     else if (code == "already-running")
         reason = "The preview is already running.";
     else if (code == "not-enough-space")
@@ -996,7 +1031,8 @@ PlayGate play_gate(bool can_play, std::string_view reason,
             return PlayGate::repair;
         return PlayGate::refused;
     }
-    if (reason == "player-missing")
+    if (reason == "player-missing" ||
+        (reason == "player-not-started" && code.starts_with("OAHU-AV")))
         return PlayGate::no_player;
     if (reason == "player-without-play")
         return PlayGate::without_play;

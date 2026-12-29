@@ -3,6 +3,7 @@
 #include "perf_panel_paint.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <functional>
@@ -587,32 +588,39 @@ std::string report(const Content& content) {
 std::string minute_line(const FrameFigures& frames, const Machine& machine,
                         const Verdict& verdict, std::string_view place) {
     std::string out;
-    const auto add = [&out](const char* name, const char* format,
-                            double value) {
+    // Machine-readable values keep a dot even if the host changed LC_NUMERIC.
+    const auto add = [&out](const char* name, int precision, double value) {
         std::array<char, 48> text{};
-        if (std::snprintf(text.data(), text.size(), format, value) > 0)
-            out +=
-                std::string(out.empty() ? "" : " ") + name + "=" + text.data();
+        const auto result =
+            std::to_chars(text.data(), text.data() + text.size(), value,
+                          std::chars_format::fixed, precision);
+        if (result.ec != std::errc{})
+            return;
+        if (!out.empty())
+            out += ' ';
+        out += name;
+        out += '=';
+        out.append(text.data(), result.ptr);
     };
     if (frames.valid) {
-        add("fps", "%.1f", frames.fps);
-        add("low1", "%.1f", frames.low_1);
-        add("low01", "%.1f", frames.low_01);
-        add("longest_ms", "%.1f", frames.longest_ms);
+        add("fps", 1, frames.fps);
+        add("low1", 1, frames.low_1);
+        add("low01", 1, frames.low_01);
+        add("longest_ms", 1, frames.longest_ms);
     }
-    const auto maybe = [&](const char* name, const char* format,
+    const auto maybe = [&](const char* name, int precision,
                            const std::optional<double>& value,
                            double factor = 1) {
         if (value)
-            add(name, format, *value * factor);
+            add(name, precision, *value * factor);
     };
-    maybe("thread_pct", "%.0f", machine.busiest_thread, 100);
-    maybe("cpu_pct", "%.0f", machine.cpu, 100);
-    maybe("gpu_pct", "%.0f", machine.gpu, 100);
-    maybe("vram_mb", "%.0f", machine.vram_gb, 1024);
-    maybe("budget_mb", "%.0f", machine.vram_budget_gb, 1024);
-    maybe("ram_mb", "%.0f", machine.ram_gb, 1024);
-    maybe("cap", "%.0f", machine.cap_fps);
+    maybe("thread_pct", 0, machine.busiest_thread, 100);
+    maybe("cpu_pct", 0, machine.cpu, 100);
+    maybe("gpu_pct", 0, machine.gpu, 100);
+    maybe("vram_mb", 0, machine.vram_gb, 1024);
+    maybe("budget_mb", 0, machine.vram_budget_gb, 1024);
+    maybe("ram_mb", 0, machine.ram_gb, 1024);
+    maybe("cap", 0, machine.cap_fps);
     // What held the frames back most of this minute.
     static constexpr std::array<const char*,
                                 static_cast<std::size_t>(Limit::count)>
@@ -624,7 +632,7 @@ std::string minute_line(const FrameFigures& frames, const Machine& machine,
             most = i;
     if (verdict.seconds() > 0) {
         out += std::string(out.empty() ? "" : " ") + "limit=" + names[most];
-        add("limit_pct", "%.0f", 100 * verdict.share(static_cast<Limit>(most)));
+        add("limit_pct", 0, 100 * verdict.share(static_cast<Limit>(most)));
     }
     if (!place.empty())
         out += (out.empty() ? "" : " ") + std::string(place);

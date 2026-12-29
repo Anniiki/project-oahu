@@ -119,21 +119,37 @@ class ThreadedDevice final : public IDirect3DDevice9 {
                     : device_.present_ticks_[(frames_queued_ - 2) % 4].load(),
                 options.context);
         }
+        // Attach the producer's timings to its own Present command. The
+        // consumer may already be a frame behind when the next call starts.
+        LARGE_INTEGER ready{}, paced{};
+        if (options.log)
+            QueryPerformanceCounter(&ready);
+        paced = ready;
         if (device_.usable() && options.pace != nullptr) {
             options.pace(device_.window_, options.context);
+            if (options.log)
+                QueryPerformanceCounter(&paced);
         }
+        const ProducerSpan producer{previous_return_ && options.log
+                                        ? ready.QuadPart - previous_return_
+                                        : 0,
+                                    device_.settle_ticks_ - previous_drain_,
+                                    paced.QuadPart - ready.QuadPart};
         if (source != nullptr || dest != nullptr || dirty != nullptr ||
             (window != nullptr && window != device_.window_)) {
             // Counted and named once, then presented whole.
             rest().refuse("Present with rectangles or another window");
         }
-        queue([](Device& d, const std::byte*) { d.present_queued(); });
+        queue([producer](Device& d, const std::byte*) {
+            d.present_queued(producer);
+        });
         device_.queue_->publish();
         const auto wanted = ++frames_queued_ - kFramesAhead;
         LARGE_INTEGER start{}, end{};
         QueryPerformanceCounter(&start);
         device_.queue_->wait_for(device_.frames_done_, wanted);
         QueryPerformanceCounter(&end);
+        previous_return_ = end.QuadPart;
         ahead_ticks_ += end.QuadPart - start.QuadPart;
         relay_shown();
         if (survey_)
@@ -147,6 +163,7 @@ class ThreadedDevice final : public IDirect3DDevice9 {
             if (survey_)
                 survey_->clear_counts();
         }
+        previous_drain_ = device_.settle_ticks_;
         return device_.usable() ? D3D_OK : D3DERR_DEVICELOST;
     }
     HRESULT STDMETHODCALLTYPE GetBackBuffer(UINT swap, UINT index,
@@ -207,12 +224,30 @@ class ThreadedDevice final : public IDirect3DDevice9 {
                                                  DWORD fvf, D3DPOOL pool,
                                                  IDirect3DVertexBuffer9** out,
                                                  HANDLE* shared) override {
+        if (out && !shared &&
+            front_static<VertexBuffer>(
+                {length, usage, static_cast<res::Pool>(pool)},
+                Kind::vertex_buffer,
+                D3DVERTEXBUFFER_DESC{D3DFMT_VERTEXDATA, D3DRTYPE_VERTEXBUFFER,
+                                     usage, pool, length, fvf},
+                out))
+            return D3D_OK;
         return rest().CreateVertexBuffer(length, usage, fvf, pool, out, shared);
     }
     HRESULT STDMETHODCALLTYPE CreateIndexBuffer(UINT length, DWORD usage,
                                                 D3DFORMAT format, D3DPOOL pool,
                                                 IDirect3DIndexBuffer9** out,
                                                 HANDLE* shared) override {
+        if (out && !shared &&
+            (format == D3DFMT_INDEX16 || format == D3DFMT_INDEX32) &&
+            front_static<IndexBuffer>(
+                {length, usage, static_cast<res::Pool>(pool),
+                 static_cast<std::uint32_t>(format)},
+                Kind::index_buffer,
+                D3DINDEXBUFFER_DESC{format, D3DRTYPE_INDEXBUFFER, usage, pool,
+                                    length},
+                out))
+            return D3D_OK;
         return rest().CreateIndexBuffer(length, usage, format, pool, out,
                                         shared);
     }
@@ -914,6 +949,34 @@ class ThreadedDevice final : public IDirect3DDevice9 {
             }
         }
     }
+    template <class Wrapper, class Desc, class I>
+    bool front_static(const res::BufferDesc& bd, Kind kind, const Desc& desc,
+                      I** out) {
+        if (!device_.usable() || (bd.usage & D3DUSAGE_DYNAMIC) ||
+            (bd.pool != res::Pool::default_pool &&
+             bd.pool != res::Pool::managed))
+            return false;
+        if (auto data = device_.resources_->front_static(bd)) {
+            // If new fails, the unpublished reservation cancels itself.
+            auto* object = new (std::nothrow)
+                Wrapper(&device_, kind, std::move(data), desc);
+            if (object) {
+                (void)push(
+                    [object](Device& d, std::byte*) {
+                        d.resources_->adopt_static(object->data());
+                        ++d.stats_.front_static_created;
+                    },
+                    0);
+                *out = object;
+                return true;
+            }
+        }
+        // Only read or update counters after draining on this path.
+        rest(bd.format ? "CreateIndexBuffer" : "CreateVertexBuffer");
+        ++device_.stats_.front_static_fallback;
+        return false;
+    }
+
     // The device, its rendering thread at rest.
     Device& rest(const char* from = __builtin_FUNCTION()) {
         device_.settle(from);
@@ -1084,6 +1147,8 @@ class ThreadedDevice final : public IDirect3DDevice9 {
     std::uint32_t frames_presented_ = 0;
     std::uint32_t frames_counted_ = 0;
     std::int64_t ahead_ticks_ = 0;
+    std::int64_t previous_return_ = 0;
+    std::int64_t previous_drain_ = 0;
     std::uint64_t calls_ = 0;
     std::uint64_t bytes_ = 0;
     std::uint64_t full_ = 0;

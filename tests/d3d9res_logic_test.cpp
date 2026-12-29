@@ -4,6 +4,7 @@
 // its page numbers, bound on CPU memory, address ledger, refusal counts.
 // Builds in Win32 and x64.
 
+#include "tdur/render/d3d9res/page_ranges.hpp"
 #include "tdur/render/d3d9res/res_format.hpp"
 #include "tdur/render/d3d9res/res_logic.hpp"
 
@@ -428,9 +429,43 @@ void ledger_and_refusals() {
           "refusals counted by name");
 }
 
+void page_ranges() {
+    using Page = res::PageRanges;
+    Page page;
+    check(!page.take(0) && !page.take(Page::kBytes + 1ULL) &&
+              page.used() == 0 && page.holes() == 1,
+          "nothing taken for no byte or too many");
+    const auto a = page.take(700), b = page.take(256),
+               rest = page.take(Page::kBytes - 1024);
+    check(a && b && rest && a->offset == 0 && a->bytes == 768 &&
+              b->offset == 768 && rest->offset == 1024 && !a->stale &&
+              !rest->stale && page.used() == Page::kBytes &&
+              page.holes() == 0 && !page.take(1),
+          "first fit until the page is full, in bytes never used");
+    page.give_back(*a);
+    page.give_back(*a);
+    check(page.used() == Page::kBytes - 768 && !page.take(769),
+          "given back once, not twice");
+    const auto c = page.take(500);
+    check(c && c->offset == 0 && c->bytes == 512 && c->stale &&
+              page.holes() == 1,
+          "a range used before says so, and the rest of it stays free");
+    page.give_back(*b);
+    check(page.holes() == 1, "neighbours given back make one hole");
+    page.give_back(*c);
+    const auto d = page.take(1024);
+    check(d && d->offset == 0 && d->stale && page.holes() == 0,
+          "that hole serves again");
+    page.give_back(*rest);
+    page.give_back(*d);
+    check(page.used() == 0 && page.holes() == 1 && page.take(Page::kBytes),
+          "the whole page again");
+}
+
 } // namespace
 
 int main() {
+    page_ranges();
     formats();
     layouts();
     locks();

@@ -10,17 +10,20 @@
 // of them; the release build derives its root from its own location and only
 // knows the compiled channel and keys.
 
+#include "launch_diagnostic.hpp"
 #include "tdur/launcher/command_line.hpp"
+#include "tdur/launcher/disc_install.hpp"
 #include "tdur/launcher/game_folder.hpp"
 #include "tdur/launcher/player.hpp"
 #include "tdur/launcher/trusted_keys.hpp"
 #include "tdur/launcher/uninstall.hpp"
 #include "tdur/launcher/updater.hpp"
 
-#if !defined(TDUR_LAUNCHER_FIXTURE)
 #include "tdur/launcher/install_root.hpp"
+#if !defined(TDUR_LAUNCHER_FIXTURE)
 #include "tdur/render/d3d9sm2/cache.hpp"
 #include "ui_window.hpp"
+#include <xinput.h>
 #endif
 
 #include <windows.h>
@@ -82,6 +85,30 @@ struct Session {
     std::uint64_t cancel_after_ms = 0;
     mutable std::string progress_lines;
 #endif
+
+    void bind_registration(RegistrationPlaces& places) const {
+        places.keep_versions = [this](const fs::path& folder) {
+            auto check = config();
+            check.root = folder;
+            const auto parent = programme_folder(folder);
+            std::error_code ec;
+            for (fs::directory_iterator it(parent, ec), end; !ec && it != end;
+                 it.increment(ec)) {
+                const auto version =
+                    parse_version(narrow(it->path().filename().wstring()));
+                if (!version ||
+                    it->path() != version_folder(folder, *version) ||
+                    !is_plain_directory(it->path()))
+                    continue;
+                const auto result = verify_version_folder(check, *version, 0);
+                if (result.ok || result.detail.contains("(error 32)") ||
+                    result.detail.contains("(error 33)") ||
+                    result.detail.contains("(error 5)"))
+                    return true;
+            }
+            return bool(ec);
+        };
+    }
 
     UpdaterConfig config() const {
         UpdaterConfig result;
@@ -241,10 +268,10 @@ std::string prepare(const Arguments& arguments, Session& session,
             return error;
         session.root = place->root;
     }
-    if (!session.transport->ok())
-        return "HTTP session unavailable";
     if (!session.root.empty())
         session.log = Logger(log_folder(session.root), "lanceur", kFixture);
+    if (!session.transport->ok())
+        session.log.line("OAHU-C1 network session unavailable");
     return {};
 }
 
@@ -398,12 +425,10 @@ constexpr Text kPlayComing{
     "Jouer arrive avec une prochaine version du lanceur.",
     "Play comes with a coming version of the launcher."};
 constexpr Text kDamaged{
-    "Project Oʻahu ne peut pas démarrer : son installation est incomplète ou "
-    "a été modifiée. Le détail est dans le dossier etat\\journaux de "
-    "l'installation.",
-    "Project Oʻahu cannot start: its installation is incomplete or was "
-    "modified. Details are in the etat\\journaux folder of the "
-    "installation."};
+    "Ouvrez ProjetOahu.exe dans le ZIP téléchargé et décompressé pour réparer "
+    "Project Oʻahu. Le détail figure dans etat\\journaux.",
+    "Run ProjetOahu.exe from the extracted download to repair Project Oʻahu. "
+    "See etat\\journaux for details."};
 constexpr Text kNotInstalled{
     "Project Oʻahu n'est pas installé dans ce dossier : démarrez-le par "
     "ProjetOahu.exe.",
@@ -428,10 +453,16 @@ int open_window(const Arguments& arguments, Session& session,
         context.rolled_back_from = parse_version(narrow(*failed));
     context.play_available = false;
     context.play_reason = kPlayComing;
+    if (!context.health_file) {
+        std::error_code temp_error;
+        const auto temp = fs::temp_directory_path(temp_error);
+        clean_installation(session.config(), temp_error ? fs::path{} : temp);
+    }
     // The Windows entry follows the version that runs; written again when
     // it is missing, so that an installation always uninstalls.
     std::string error;
-    if (const auto places = user_registration_places(error)) {
+    if (auto places = user_registration_places(error)) {
+        session.bind_registration(*places);
         context.places = *places;
         if (!refresh_uninstall_entry(*places, session.root,
                                      to_string(checked.version), false, error))
@@ -457,13 +488,308 @@ constexpr Text kInstallFailed{
     "Project Oʻahu could not install: this folder does not hold a complete, "
     "signed package. Extract the downloaded archive again."};
 
+int start_installed(Session& session, const fs::path& package) {
+    std::string error;
+    const auto activate = [&] {
+        const auto lock = root_mutex_name(session.root);
+        const auto name =
+            L"ProjetOahuLauncher-" + lock.substr(lock.rfind(L'-') + 1);
+        const auto window = FindWindowW(name.c_str(), nullptr);
+        if (!window)
+            return false;
+        ShowWindowAsync(window, IsIconic(window) ? SW_RESTORE : SW_SHOW);
+        SetForegroundWindow(window);
+        return true;
+    };
+    const auto launch = [&](const fs::path& bootstrap) {
+        if (activate())
+            return true;
+        auto child = start_child(bootstrap, {}, false, error);
+        if (!child)
+            return false;
+        close_child(*child);
+        return true;
+    };
+    const auto lang = system_language();
+    const auto where = "\n" + narrow(session.root.wstring()) + "\n\n";
+    const auto damaged = translated(
+        lang, "The installed version folder is incomplete or modified.");
+    const auto consent = [&] {
+        InstallState current;
+        std::string why;
+        if (!load_state(session.root, current, why) &&
+            verified_recovery(session.config())) {
+            const auto restore =
+                std::string(translated(lang, "Restore the verified signed "
+                                             "version of this installation?")) +
+                where;
+            return MessageBoxW(
+                       nullptr, widen(restore).c_str(), L"Project Oʻahu",
+                       MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
+        }
+        const auto question =
+            antivirus_notice(lang, error) + std::string(damaged) + where +
+            std::string(translated(
+                lang, "Repair with this signed package of the same version? "
+                      "Old files will be kept in the etat folder."));
+        return MessageBoxW(nullptr, widen(question).c_str(), L"Project Oʻahu",
+                           MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
+    };
+    const auto offer = [&](const Version& version) {
+        const auto text =
+            local_format(lang, "Install version {} from this signed archive?",
+                         to_string(version)) +
+            where;
+        return MessageBoxW(nullptr, widen(text).c_str(), L"Project Oʻahu",
+                           MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
+    };
+    bool retry_repair = false;
+    for (;;) {
+        if (reopen_installation(session.config(), launch, error, package,
+                                consent, root_use, offer, retry_repair))
+            return kExitOk;
+        std::string message;
+        if (error.starts_with("busy-update: ")) {
+            message =
+                local_format(lang,
+                             "Close {} and select Retry. No program will "
+                             "be closed automatically.",
+                             error.ends_with("game") ? "Test Drive Unlimited"
+                                                     : "Project Oʻahu") +
+                where;
+            // An ordinary situation: no error code and no report.
+            if (MessageBoxW(nullptr, widen(message).c_str(), L"Project Oʻahu",
+                            MB_RETRYCANCEL | MB_ICONINFORMATION) != IDRETRY)
+                return kExitRefused;
+            continue;
+        } else if (error.starts_with("busy: ")) {
+            if (installed_release(session.config()) && activate())
+                return kExitOk;
+            message = local_format(lang,
+                                   "Close {} and select Retry. No program will "
+                                   "be closed automatically.",
+                                   error.substr(6)) +
+                      where;
+        } else {
+            const auto reason =
+                error.starts_with("folder:")
+                    ? damaged
+                    : translated(
+                          lang, error.starts_with("bootstrap:")
+                                    ? "The starter differs from the installed "
+                                      "version."
+                                    : "This installation could not be opened.");
+            message =
+                std::string(reason) + where +
+                std::string(translated(
+                    lang,
+                    "Retry with a complete ZIP of this or a newer version. "
+                    "Otherwise uninstall Project Oʻahu in Windows Settings and "
+                    "run ProjetOahu.exe from the extracted ZIP."));
+        }
+        const bool repeat = error.contains("OAHU-AVR");
+        if (repeat)
+            message = where;
+        if (report_dialog(widen(message), lang, error, session.root, true) !=
+            IDRETRY)
+            return kExitRefused;
+        retry_repair = true;
+    }
+}
+
+// No progress toggle here. The other root is always kept by default.
+struct OtherCopy {
+    std::wstring question, keep, clean;
+    WORD held = 0;
+    bool released = false;
+
+    static INT_PTR CALLBACK procedure(HWND window, UINT msg, WPARAM w,
+                                      LPARAM l) {
+        auto* page =
+            reinterpret_cast<OtherCopy*>(GetWindowLongPtrW(window, DWLP_USER));
+        if (msg == WM_INITDIALOG) {
+            page = reinterpret_cast<OtherCopy*>(l);
+            SetWindowLongPtrW(window, DWLP_USER, l);
+            SetWindowTextW(window, L"Project Oʻahu");
+            const auto control = [&](const wchar_t* type,
+                                     const std::wstring& label, int id,
+                                     DWORD style, RECT rect) {
+                MapDialogRect(window, &rect);
+                const auto child = CreateWindowExW(
+                    0, type, label.c_str(), WS_CHILD | WS_VISIBLE | style,
+                    rect.left, rect.top, rect.right - rect.left,
+                    rect.bottom - rect.top, window,
+                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+                    GetModuleHandleW(nullptr), nullptr);
+                if (child)
+                    SendMessageW(child, WM_SETFONT,
+                                 SendMessageW(window, WM_GETFONT, 0, 0), TRUE);
+                return child;
+            };
+            const auto text = control(L"STATIC", page->question, 101,
+                                      SS_NOPREFIX, {10, 9, 306, 95});
+            const auto keep_button =
+                control(L"BUTTON", page->keep, IDCANCEL,
+                        WS_TABSTOP | BS_DEFPUSHBUTTON, {12, 103, 148, 125});
+            const auto clean_button =
+                control(L"BUTTON", page->clean, IDYES,
+                        WS_TABSTOP | BS_PUSHBUTTON, {166, 103, 302, 125});
+            if (!text || !keep_button || !clean_button) {
+                EndDialog(window, IDCANCEL);
+                return TRUE;
+            }
+            SetTimer(window, 1, 50, nullptr);
+            SetFocus(keep_button);
+            return FALSE;
+        }
+        if (msg == WM_COMMAND && (LOWORD(w) == IDCANCEL || LOWORD(w) == IDYES ||
+                                  LOWORD(w) == IDOK)) {
+            EndDialog(window, LOWORD(w) == IDYES ? IDYES : IDCANCEL);
+            return TRUE;
+        }
+        if (msg == WM_TIMER && page) {
+            if (GetForegroundWindow() != window) {
+                page->released = false;
+                return TRUE;
+            }
+            WORD buttons = 0;
+            for (DWORD slot = 0; slot < XUSER_MAX_COUNT; ++slot) {
+                XINPUT_STATE pad{};
+                if (XInputGetState(slot, &pad) == ERROR_SUCCESS)
+                    buttons |= pad.Gamepad.wButtons;
+            }
+            if (!buttons)
+                page->released = true;
+            const auto edges = buttons & ~page->held;
+            page->held = buttons;
+            if (!page->released)
+                return TRUE;
+            if (edges & XINPUT_GAMEPAD_B)
+                EndDialog(window, IDCANCEL);
+            else if (edges & XINPUT_GAMEPAD_A)
+                EndDialog(window, GetFocus() == GetDlgItem(window, IDYES)
+                                      ? IDYES
+                                      : IDCANCEL);
+            else if (edges &
+                     (XINPUT_GAMEPAD_DPAD_LEFT | XINPUT_GAMEPAD_DPAD_RIGHT))
+                SendMessageW(window, WM_NEXTDLGCTL, 0, 0);
+            return TRUE;
+        }
+        return FALSE;
+    }
+
+    bool ask() {
+        struct Template {
+            DLGTEMPLATE header;
+            WORD menu, cls, title;
+        };
+        alignas(DWORD) const Template dialog{
+            {WS_CAPTION | WS_SYSMENU | WS_POPUP | DS_MODALFRAME | DS_CENTER, 0,
+             0, 0, 0, 316, 135},
+            0,
+            0,
+            0};
+        return DialogBoxIndirectParamW(GetModuleHandleW(nullptr),
+                                       &dialog.header, nullptr, procedure,
+                                       reinterpret_cast<LPARAM>(this)) == IDYES;
+    }
+};
+
+#else
+int start_installed(Session& session, const fs::path& package) {
+    std::string error;
+    const auto run = [&](const fs::path& file) {
+        auto child = start_child(file,
+                                 {L"--fixture-root", session.root.native(),
+                                  L"--fixture-trial-seconds", L"10"},
+                                 true, error);
+        if (!child)
+            return false;
+        close_child(*child);
+        return true;
+    };
+    return reopen_installation(session.config(), run, error, package,
+                               [] { return true; })
+               ? kExitOk
+               : kExitRefused;
+}
+#endif
+
+void other_installation(Session& session, const fs::path& package,
+                        const fs::path& path,
+                        const RegistrationPlaces& places) {
+    auto other = session.config();
+    other.root = path;
+    if (!duplicate_cleanup_safe(other, session.root, package))
+        return;
+#if !defined(TDUR_LAUNCHER_FIXTURE)
+    const auto lang = system_language();
+    OtherCopy page;
+    page.question =
+        widen(translated(lang, "Another Project Oʻahu installation")) + L"\n" +
+        path.wstring() + L"\n" + std::to_wstring(tree_bytes(path) / 1048576) +
+        L" MiB\n\n" +
+        widen(translated(lang, "Remove this installation and its game copy? "
+                               "Progress stays in joueur."));
+    page.keep = widen(translated(lang, "Keep"));
+    page.clean = widen(translated(lang, "Clean up"));
+    if (!page.ask())
+        return;
+#else
+    if (GetEnvironmentVariableW(L"TDUR_LAUNCHER_FIXTURE_CLEAN", nullptr, 0) ==
+        0)
+        return;
+#endif
+    std::string error;
+    const auto lock = RootMutex::acquire(path, 3000, error);
+    if (!lock || !duplicate_cleanup_safe(other, session.root, package)) {
+        session.log.line("duplicate retained: changed or busy " +
+                         narrow(path.wstring()) + " " + error);
+        return;
+    }
+    UninstallRequest request;
+    request.root = path;
+    request.places = places;
+    request.log = &session.log;
+    request.hidden_console = true;
+    const auto result = uninstall_installation(request);
+#if !defined(TDUR_LAUNCHER_FIXTURE)
+    if (!result.ok) {
+        const auto text =
+            uninstall_result_text(result, narrow(path.wstring()), lang);
+        show_local_message(lang == Language::french ? text.fr : text.en);
+    }
+#else
+    if (!result.ok)
+        write_standard_error(result.detail);
+#endif
+}
+
 // First installation from the unpacked package this launcher runs from. The
 // root is chosen under the player mode's rules and created private; the
 // release is installed there with its bootstrap, which then starts the
 // installed launcher. An installation already there is simply started: it
 // updates itself.
-int command_first_install(Session& session) {
+int command_first_install(Session& session, const Arguments& args) {
     std::string error;
+    LaunchReads sharing(&session.log);
+    std::optional<fs::path> priority_root;
+#if defined(TDUR_LAUNCHER_FIXTURE)
+    const auto exe = executable_path();
+    const auto* key = args.value(L"--fixture-registry-key");
+    const auto* shell = args.value(L"--fixture-shortcut-dir");
+    if (!exe || !key || !shell || !session.root.is_absolute())
+        return kExitUsage;
+    const auto package = exe->parent_path();
+    auto places = test_registration_places(*key, fs::path(*shell), error);
+    if (!places)
+        return kExitUsage;
+    std::string places_error;
+    fs::path documents;
+    std::optional<fs::path> game;
+    std::vector<RootCandidate> candidates{root_facts(session.root)};
+#else
+    (void)args;
     const auto exe = executable_path();
     if (!exe) {
         show_message(kDamaged);
@@ -472,71 +798,90 @@ int command_first_install(Session& session) {
     const fs::path package = exe->parent_path();
     const auto documents = documents_folder();
     std::string places_error;
-    const auto places = user_registration_places(places_error);
+    auto places = user_registration_places(places_error);
     auto game = registered_game_folder();
     if (game &&
         (!game->is_absolute() || game->root_name().native().size() != 2 ||
          GetDriveTypeW(game->root_path().c_str()) != DRIVE_FIXED))
         game.reset();
     auto candidates = install_root_candidates(game);
+#endif
     if (places) {
+        session.bind_registration(*places);
         if (const auto entry = read_uninstall_entry(*places)) {
             const auto prior = root_facts(entry->install_location);
-            if (check_install_root(prior, {}, documents, 0) ==
+            // A folder that still holds the player's games stays proposed,
+            // however damaged its program is.
+            if ((!stale_registration(*places,
+                                     prior.path / widen(kBootstrapFileName)) ||
+                 is_plain_directory(prior.path / L"joueur")) &&
+                check_install_root(prior, {}, documents, 0) ==
                     RootRefusal::none &&
-                is_plain_directory(prior.path / L"etat"))
+                is_plain_directory(prior.path / L"etat")) {
+                priority_root = prior.path;
                 candidates.insert(candidates.begin(), prior);
+            }
         }
     }
     std::erase_if(candidates, [&](const auto& candidate) {
-        return check_install_root(candidate, {}, documents, 0) !=
-               RootRefusal::none;
+        return folders_overlap(candidate.path, package) ||
+               check_install_root(candidate, game.value_or(fs::path{}),
+                                  documents, 0) != RootRefusal::none;
     });
-    // An installation already there is started as it is: it updates itself.
+    if (priority_root && !candidates.empty() &&
+        candidates.front().path == *priority_root) {
+        auto inspect = session.config();
+        inspect.root = *priority_root;
+        if (!installed_release(inspect) && !interrupted_setup(inspect.root)) {
+            session.root = *priority_root;
+            session.log = Logger(log_folder(session.root), "lanceur", kFixture);
+            session.log.line("registered root needs verification: " +
+                             narrow(priority_root->wstring()));
+            return start_installed(session, package);
+        }
+    }
+    std::vector<fs::path> complete;
+    for (const auto& candidate : candidates) {
+        if (folders_overlap(candidate.path, package) ||
+            std::ranges::any_of(complete, [&](const auto& seen) {
+                return folders_overlap(seen, candidate.path);
+            }))
+            continue;
+        auto inspect = session.config();
+        inspect.root = candidate.path;
+        if (installed_release(inspect))
+            complete.push_back(candidate.path);
+    }
+    if (!complete.empty()) {
+        session.root = complete.front();
+        session.log = Logger(log_folder(session.root), "lanceur", kFixture);
+        for (const auto& candidate : candidates)
+            if (!folders_overlap(session.root, candidate.path) &&
+                is_plain_file(state_file(candidate.path)))
+                session.log.line("other root found: " +
+                                 narrow(candidate.path.wstring()));
+        if (places)
+            for (std::size_t n = 1; n < complete.size(); ++n)
+                other_installation(session, package, complete[n], *places);
+        return start_installed(session, package);
+    }
+    // A damaged installation gets a chance to recover before a new one is made.
     // A root held by the preview's own installer is never adopted.
     if (const auto existing = existing_installation(candidates)) {
         if (existing->preview) {
+#if !defined(TDUR_LAUNCHER_FIXTURE)
             const std::string where = narrow(existing->root.wstring());
             show_local_message(local_format(
                 system_language(),
                 "Uninstall the preview in {} before installing Project Oʻahu.",
                 where));
+#endif
             return kExitRefused;
         }
         // A registration records a location, not authority to execute a file.
-        const auto bootstrap = existing->root / widen(kBootstrapFileName);
         session.root = existing->root;
-        InstallState current;
-        FileDigest actual;
-        bool shared = true;
-        if (!is_plain_directory(session.root / L"etat") ||
-            !others_may_write(session.root, shared, error) || shared ||
-            !load_state(session.root, current, error) ||
-            !hash_file(bootstrap, actual, error)) {
-            show_message(kDamaged);
-            return kExitRefused;
-        }
-        const auto checked = verify_version_folder(
-            session.config(), current.current, current.current_sequence);
-        if (!checked.ok || !checked.manifest ||
-            !std::ranges::any_of(checked.manifest->files,
-                                 [&](const auto& file) {
-                                     return file.role == "bootstrap" &&
-                                            actual.size == file.size &&
-                                            actual.sha256 == file.sha256;
-                                 })) {
-            show_message(
-                "Utilisez le raccourci de votre installation existante.",
-                "Use the shortcut of your existing installation.");
-            return kExitRefused;
-        }
-        auto child = start_child(bootstrap, {}, false, error);
-        if (!child) {
-            show_message(kDamaged);
-            return kExitLocal;
-        }
-        close_child(*child);
-        return kExitOk;
+        session.log = Logger(log_folder(session.root), "lanceur", kFixture);
+        return start_installed(session, package);
     }
     const auto original = game.value_or(fs::path{});
     std::erase_if(candidates, [&](const auto& candidate) {
@@ -545,7 +890,11 @@ int command_first_install(Session& session) {
     });
     const auto choice = choose_install_root(candidates, original, documents,
                                             disc::bytes + (1ULL << 30));
-#if defined(TDUR_LAUNCHER_TRIALS)
+#if defined(TDUR_LAUNCHER_FIXTURE)
+    if (!choice.root)
+        return kExitRefused;
+    session.root = *choice.root;
+#elif defined(TDUR_LAUNCHER_TRIALS)
     if (!choice.root)
         return kExitRefused;
     session.root = *choice.root;
@@ -574,17 +923,24 @@ int command_first_install(Session& session) {
                        disc::bytes + (1ULL << 30)) != RootRefusal::none ||
         folders_overlap(session.root, original) ||
         folders_overlap(session.root, package) ||
-        !create_private_directory(session.root, error) ||
+        (!kept_progress_only(session.root) &&
+         !interrupted_setup(session.root) &&
+         !create_private_directory(session.root, error)) ||
         !ensure_private_root(session.root, error)) {
+#if !defined(TDUR_LAUNCHER_FIXTURE)
         show_local_message(local_format(system_language(),
                                         "Project Oʻahu cannot use {}. {}",
                                         narrow(session.root.wstring()), error));
+#endif
         return kExitRefused;
     }
     session.log = Logger(log_folder(session.root), "lanceur", kFixture);
+    const auto started_at = GetTickCount64();
     const auto installed = install_from_folder(session.config(), package);
+    report_stage(&session.log, "install", installed.ok, started_at);
     if (!installed.ok && installed.detail != "already installed") {
         session.log.line("first installation refused: " + installed.detail);
+#if !defined(TDUR_LAUNCHER_FIXTURE)
         // What the package itself fails says to extract it again; anything
         // else (disk, lock) is named as it is.
         const bool package_fault =
@@ -593,12 +949,16 @@ int command_first_install(Session& session) {
             installed.detail.find("SHA-256") != std::string::npos ||
             installed.detail.find("size") != std::string::npos ||
             installed.detail.find("missing") != std::string::npos;
-        if (package_fault)
-            show_message(kInstallFailed);
+        if (package_fault ||
+            !antivirus_notice(system_language(), installed.detail).empty())
+            report_dialog(widen(kInstallFailed.in(system_language())),
+                          system_language(), "package: " + installed.detail,
+                          session.root);
         else
             show_local_message(local_format(
                 system_language(), "Could not install Project Oʻahu in {}. {}",
                 narrow(session.root.wstring()), installed.detail));
+#endif
         return kExitRefused;
     }
     session.log.line(installed.ok ? "first installation from " +
@@ -618,6 +978,7 @@ int command_first_install(Session& session) {
                                                       to_string(state.current));
         if (!registered.detail.empty())
             session.log.line("registration: " + registered.detail);
+#if !defined(TDUR_LAUNCHER_FIXTURE)
         if (!registered.desktop && !registered.programs) {
             const std::string bootstrap =
                 narrow((session.root / widen(kBootstrapFileName)).wstring());
@@ -626,11 +987,12 @@ int command_first_install(Session& session) {
                 "Project Oʻahu is installed without a shortcut. Start {}.",
                 bootstrap));
         }
+#endif
     } else if (installed.ok) {
         session.log.line("registration skipped: " +
                          (places ? error : places_error));
     }
-#if !defined(TDUR_LAUNCHER_TRIALS)
+#if !defined(TDUR_LAUNCHER_TRIALS) && !defined(TDUR_LAUNCHER_FIXTURE)
     if (installed.ok && game) {
         OptionValues options;
         for (const auto& language : disc::languages) {
@@ -657,28 +1019,25 @@ int command_first_install(Session& session) {
                          "preparation.");
     }
 #endif
-    auto child =
-        start_child(session.root / widen(kBootstrapFileName), {}, false, error);
-    if (!child) {
-        session.log.line("installed bootstrap not started: " + error);
-        show_message(kDamaged);
-        return kExitLocal;
-    }
-    close_child(*child);
-    return kExitOk;
+    return start_installed(session, package);
 }
-#endif
 
 int command_started(const Arguments& arguments, Session& session) {
     SelfCheck checked;
     std::string error;
-    if (!self_check(session, checked, error)) {
+    LaunchReads reads(&session.log);
+    const auto started_at = GetTickCount64();
+    const bool passed = self_check(session, checked, error);
+    report_stage(&session.log, "verify", passed, started_at);
+    if (!passed) {
         session.log.line("self-check: " + error);
 #if !defined(TDUR_LAUNCHER_FIXTURE)
         // On trial, the bootstrap comes back to the previous version; a
         // confirmed version has no one else to tell the player.
         if (arguments.value(L"--health-file") == nullptr)
-            show_message(kDamaged);
+            report_dialog(widen(kDamaged.in(system_language())),
+                          system_language(), "self-check: " + error,
+                          session.root);
 #endif
         return kExitSelfCheck;
     }
@@ -695,6 +1054,9 @@ int command_started(const Arguments& arguments, Session& session) {
     }
     return kExitOk;
 #else
+    if (!arguments.value(L"--health-file") &&
+        !refresh_starter(session.config(), checked.version, error))
+        session.log.line("shortcut refresh: " + error);
     return open_window(arguments, session, checked);
 #endif
 }
@@ -939,6 +1301,11 @@ int command_play(const Arguments& arguments, Session& session) {
                                             values, capabilities, error);
     if (!options)
         return state_error(arguments, result, error);
+    LaunchReads sharing(&session.log);
+    const auto ready = verify_version_folder(session.config(), state.current,
+                                             state.current_sequence);
+    if (!ready.ok)
+        return state_error(arguments, result, "folder: " + ready.detail);
     auto started = start_play(session.root, folder, *options, true);
     if (!started.process)
         return state_error(arguments, result, started.error);
@@ -989,8 +1356,10 @@ int command_install(const Arguments& arguments, Session& session) {
     if (installed.ok && key != nullptr && shortcuts != nullptr) {
         std::string error;
         InstallState state;
-        const auto places =
+        auto places =
             test_registration_places(*key, fs::path(*shortcuts), error);
+        if (places)
+            session.bind_registration(*places);
         if (!places || !load_state(session.root, state, error)) {
             result.text("registration", error);
             return finish(arguments, result, kExitLocal);
@@ -1015,10 +1384,8 @@ int run(const std::vector<std::wstring>& args) {
 #if defined(TDUR_LAUNCHER_FIXTURE)
         L"--fixture-fast", L"--player-check", L"--play",
         L"--prepare-game",
-#else
-        // Release only: a test variant never chooses a root of the machine.
-        L"--first-install",
 #endif
+        L"--first-install",
     };
     const std::set<std::wstring> values = {
         L"--verify-envelope",
@@ -1056,6 +1423,7 @@ int run(const std::vector<std::wstring>& args) {
     commands += arguments->has(L"--player-check") ? 1 : 0;
     commands += arguments->has(L"--play") ? 1 : 0;
     commands += arguments->has(L"--prepare-game") ? 1 : 0;
+    commands += arguments->has(L"--first-install") ? 1 : 0;
     if (commands != 1)
         return usage("exactly one command is required");
 #else
@@ -1084,7 +1452,9 @@ int run(const std::vector<std::wstring>& args) {
     else if (arguments->has(L"--first-install"))
         root_source = RootSource::none;
 #endif
+    const auto begin = GetTickCount64();
     const std::string refused = prepare(*arguments, session, root_source);
+    report_stage(&session.log, "open", refused.empty(), begin);
     if (!refused.empty()) {
 #if !defined(TDUR_LAUNCHER_FIXTURE)
         if (window)
@@ -1099,10 +1469,8 @@ int run(const std::vector<std::wstring>& args) {
     }
     if (arguments->value(L"--verify-envelope"))
         return command_verify(*arguments, session);
-#if !defined(TDUR_LAUNCHER_FIXTURE)
     if (arguments->has(L"--first-install"))
-        return command_first_install(session);
-#endif
+        return command_first_install(session, *arguments);
     if (arguments->has(L"--check-update"))
         return command_check(*arguments, session);
     if (arguments->has(L"--apply-update"))

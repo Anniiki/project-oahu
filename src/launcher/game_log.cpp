@@ -201,11 +201,15 @@ GameLog parse_game_log(std::string_view text) {
         std::vector<GameLogLine> kept(1);
         std::size_t problems = 0;
         std::size_t minutes = 0;
+        std::size_t pauses = 0;
+        std::size_t hitches = 0;
         std::size_t wheel = 0;
         std::size_t display = 0;
         for (auto line = from; line != to; ++line) {
             // Each its own limit: a loose cable never hides the trouble.
             if (line->problem ? problems++ < kGameLogTrouble
+                : long_frame(*line)    ? pauses++ < kGameLogTrouble
+                : short_hitches(*line) ? hitches++ < kGameLogTrouble
                 : played_minute(*line)
                     ? minutes++ < kGameLogTrouble
                 : said_of_display(*line)
@@ -222,6 +226,14 @@ GameLog parse_game_log(std::string_view text) {
                          std::make_move_iterator(kept.end()));
     }
     return log;
+}
+
+bool long_frame(const GameLogLine& line) {
+    return line.text.starts_with("d3d12-direct-long-frame ");
+}
+
+bool short_hitches(const GameLogLine& line) {
+    return line.text.starts_with("d3d12-direct-hitches ");
 }
 
 bool played_minute(const GameLogLine& line) {

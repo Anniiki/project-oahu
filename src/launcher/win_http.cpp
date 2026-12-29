@@ -58,6 +58,10 @@ std::wstring query_text(HINTERNET request, DWORD info) {
 WinHttpTransport::WinHttpTransport(const std::wstring& user_agent,
                                    HttpTimeouts timeouts,
                                    bool direct_connection) {
+#if defined(TDUR_LAUNCHER_FIXTURE)
+    if (GetEnvironmentVariableW(L"TDUR_FIXTURE_OFFLINE", nullptr, 0) > 0)
+        return;
+#endif
     const HINTERNET session =
         WinHttpOpen(user_agent.c_str(),
                     direct_connection ? WINHTTP_ACCESS_TYPE_NO_PROXY

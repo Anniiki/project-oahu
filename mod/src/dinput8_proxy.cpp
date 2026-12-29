@@ -7,6 +7,7 @@
 #include "tdur/mod/observation_hooks.hpp"
 
 #include "tdur/mod/stream_fix.hpp"
+#include "tdur/mod/vehicle_fade.hpp"
 
 #include "tdur/mod/loading_probe.hpp"
 #if defined(TDUR_MOD_GAMEPAD)
@@ -107,6 +108,7 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
         }
         TdurInstallLoadingProbe();
         TdurInstallStreamFix();
+        TdurInstallVehicleFade();
         return TRUE;
     }
     // No worker thread, COM initialization or system DirectInput load here.

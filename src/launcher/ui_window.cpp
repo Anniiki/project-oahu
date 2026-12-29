@@ -1,4 +1,5 @@
 #include "ui_window.hpp"
+#include "launch_diagnostic.hpp"
 
 #include "disc_page.hpp"
 #include "ui_art.hpp"
@@ -33,8 +34,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <format>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -50,11 +53,13 @@ constexpr wchar_t kTitle[] = L"Project Oʻahu";
 constexpr UINT kUpdateDownloading = WM_APP + 1;
 constexpr UINT kUpdateDone = WM_APP + 2;
 constexpr UINT kUpdateProgress = WM_APP + 3;
+constexpr UINT kPlayVerified = WM_APP + 9;
 constexpr UINT kPlayerChecked = WM_APP + 4;
 constexpr UINT kPrepared = WM_APP + 5;
 constexpr UINT kUninstalled = WM_APP + 6;
 // The search of the game folder on the disks ended.
 constexpr UINT kGameFolderSearched = WM_APP + 8;
+constexpr UINT_PTR kRedrawTimer = 6;
 constexpr UINT_PTR kPadTimer = 1;
 constexpr UINT_PTR kHealthTimer = 2;
 constexpr UINT_PTR kRestartTimer = 3;
@@ -91,13 +96,11 @@ constexpr float kBottom = 56.0f; // room for the hints
 constexpr float kSpinnerWidth = 250.0f;
 constexpr int kDefaultWidth = 1280;
 constexpr int kDefaultHeight = 760;
-constexpr int kMinimumWidth = 1100;
-constexpr int kMinimumHeight = 620;
 
-constexpr UINT32 kBackground = 0x0B121C;
-constexpr UINT32 kPanel = 0x131D2B;
-constexpr UINT32 kFocusFill = 0x1B2A3E;
-constexpr UINT32 kEdge = 0x223349;
+constexpr UINT32 kBackground = 0x02050C;
+constexpr UINT32 kPanel = 0x0B1526;
+constexpr UINT32 kFocusFill = 0x12294A;
+constexpr UINT32 kEdge = 0x1F4576;
 constexpr UINT32 kText = 0xEEF3F8;
 constexpr UINT32 kDim = 0x97A8BB;
 constexpr UINT32 kGreyed = 0x7E92AD; // 4.5:1 on every dark ground
@@ -356,6 +359,10 @@ class LauncherWindow {
     ~LauncherWindow() {
         stop_disc();
         closing_ = true;
+        if (verify_worker_.joinable())
+            verify_worker_.join();
+        if (refresh_worker_.joinable())
+            refresh_worker_.join();
         if (worker_.joinable())
             worker_.join();
         if (player_worker_.joinable())
@@ -391,13 +398,17 @@ class LauncherWindow {
     void draw_help(const std::vector<Row>& rows, D2D1_RECT_F area);
     void draw_flag(Language language, float x, float y);
     void draw_text(std::string_view text, IDWriteTextFormat* format,
-                   D2D1_RECT_F rect, UINT32 rgb);
+                   D2D1_RECT_F rect, UINT32 rgb, bool chrome = false);
+    // Chrome letters over their shadow, as on the banners of the project.
+    void draw_title(std::string_view text, IDWriteTextFormat* format,
+                    D2D1_RECT_F rect);
     void draw_disc(D2D1_SIZE_F size);
     void disc_input(Input value);
     void poll_disc();
     void begin_discovery();
     std::optional<disc::Request> first_choice_;
     disc::Discovery discovery_;
+    disc::CopyPreview preview_;
     disc::Path suggested_extraction_;
     void stop_disc() {
         disc_cancel_ = true;
@@ -480,6 +491,7 @@ class LauncherWindow {
     void write_health();
     void keep_unreadable_options(const std::string& reason);
     bool save_options();
+    void read_held_options();
     void take_game_choices();
     std::string notes_for(const std::string& english,
                           const std::string& french) const;
@@ -501,6 +513,7 @@ class LauncherWindow {
     disc::Result disc_result_;
     WindowContext context_;
     HWND hwnd_ = nullptr;
+    PageFit page_fit_;
     bool preparing_shaders_ = false;
     std::optional<std::filesystem::path> game_folder_;
     GameFolderSource game_folder_source_ = GameFolderSource::none;
@@ -542,13 +555,23 @@ class LauncherWindow {
     ComPtr<ID2D1HwndRenderTarget> hwnd_target_;
     ComPtr<ID2D1RenderTarget> target_;
     ComPtr<ID2D1SolidColorBrush> brush_;
+    Pictures pictures_;
     UiState state_;
     OptionValues values_;
     std::filesystem::path options_file_;
     bool options_writable_ = true;
+    bool options_unread_ = false; // held by another program at the opening
     std::vector<HitBox> hits_;
+    WindowRedraw redraw_;
+    HPOWERNOTIFY display_notice_ = nullptr;
     bool painted_ = false;
     bool health_written_ = false;
+    std::jthread refresh_worker_;
+    std::thread verify_worker_;
+    std::atomic<bool> verification_done_{false};
+    std::string verification_error_;
+    std::function<void()> pending_play_;
+    bool refreshed_ = false; // Read only after joining the worker.
     bool check_after_health_ = false;
     // The player mode: its capabilities, the reason why Play is greyed, the
     // check running in the background and the session started from here.
@@ -584,6 +607,7 @@ class LauncherWindow {
     PresenceSession presence_;
     bool presence_tried_ = false;
     bool presence_missing_said_ = false;
+    bool expect_live_ = false;
     std::uint64_t session_tick_ = 0;
     std::uint64_t session_start_ms_ = 0;
     bool close_after_session_ = false;
@@ -713,6 +737,7 @@ bool LauncherWindow::ensure_target() {
                                             hwnd_target_.GetAddressOf())))
         return false;
     target_ = hwnd_target_;
+    pictures_ = {};
     if (!create_brush()) {
         target_.Reset();
         hwnd_target_.Reset();
@@ -779,7 +804,7 @@ void LauncherWindow::draw_flag(Language language, float x, float y) {
 }
 
 void LauncherWindow::draw_text(std::string_view text, IDWriteTextFormat* format,
-                               D2D1_RECT_F rect, UINT32 rgb) {
+                               D2D1_RECT_F rect, UINT32 rgb, bool chrome) {
     if (text.empty())
         return;
     const auto width = rect.right - rect.left, height = rect.bottom - rect.top;
@@ -812,8 +837,38 @@ void LauncherWindow::draw_text(std::string_view text, IDWriteTextFormat* format,
         if (FAILED(layout->SetFontSize(size, {0, count})))
             break;
     }
-    target_->DrawTextLayout({rect.left, rect.top}, layout.Get(), brush_.Get(),
+    ComPtr<ID2D1LinearGradientBrush> metal;
+    DWRITE_TEXT_METRICS placed{};
+    if (chrome && SUCCEEDED(layout->GetMetrics(&placed))) {
+        constexpr D2D1_GRADIENT_STOP stops[] = {
+            {0.0f, {1, 1, 1, 1}},
+            {0.40f, {0.93f, 0.95f, 0.98f, 1}},
+            {0.66f, {0.66f, 0.73f, 0.82f, 1}},
+            {0.84f, {0.80f, 0.86f, 0.93f, 1}},
+            {1.0f, {1, 1, 1, 1}}};
+        // The capitals stand between these shares of a line.
+        const float top = rect.top + placed.top + placed.height * 0.27f;
+        const float foot = rect.top + placed.top + placed.height * 0.79f;
+        ComPtr<ID2D1GradientStopCollection> list;
+        if (SUCCEEDED(target_->CreateGradientStopCollection(
+                stops, static_cast<UINT32>(std::size(stops)), &list)))
+            target_->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties({0, top}, {0, foot}),
+                list.Get(), &metal);
+    }
+    ID2D1Brush* ink = brush_.Get();
+    if (metal)
+        ink = metal.Get();
+    target_->DrawTextLayout({rect.left, rect.top}, layout.Get(), ink,
                             D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+void LauncherWindow::draw_title(std::string_view text,
+                                IDWriteTextFormat* format, D2D1_RECT_F rect) {
+    draw_text(text, format,
+              {rect.left + 1, rect.top + 2, rect.right + 1, rect.bottom + 2},
+              0x000000);
+    draw_text(text, format, rect, 0xFFFFFF, true);
 }
 
 void LauncherWindow::panel(D2D1_RECT_F rect, UINT32 rgb, float radius) {
@@ -870,6 +925,15 @@ void LauncherWindow::draw_row(const Row& row, std::size_t index, float left,
     panel(rect, focused ? kFocusFill : kPanel, kRound);
     if (focused)
         ring(rect, kAccent, 2.0f, kRound);
+    if (row.kind == RowKind::purge_progress) {
+        const D2D1_RECT_F box{left + 16, top + 18, left + 38, top + 40};
+        ring(box, kText, 2.0f, 3.0f);
+        if (state_.purge_progress)
+            panel({left + 20, top + 22, left + 34, top + 36}, kAccent, 2.0f);
+        draw_text(row.label.in(language), label_format_.Get(),
+                  {left + 52, top + 17, right - 12, top + height - 4}, kText);
+        return;
+    }
     if (row.kind != RowKind::option) {
         // A refused game folder says why on several lines.
         const bool wraps =
@@ -980,15 +1044,25 @@ void LauncherWindow::draw_help(const std::vector<Row>& rows, D2D1_RECT_F area) {
 }
 
 void LauncherWindow::paint() {
-    if (!ensure_target())
-        return;
-    const HRESULT drawn = draw_frame();
-    if (SUCCEEDED(drawn))
+    const bool waiting = redraw_.pending();
+    const HRESULT drawn = ensure_target() ? draw_frame() : E_FAIL;
+    if (SUCCEEDED(drawn)) {
         painted_ = true;
-    if (drawn == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
+        // The first result can describe EndDraw, not current visibility.
+        // Consume it here. Only the later timer probe decides visibility.
+        redraw_.drawn(hwnd_target_ && hwnd_target_->CheckWindowState() ==
+                                          D2D1_WINDOW_STATE_OCCLUDED);
+    } else {
         brush_.Reset();
         target_.Reset();
         hwnd_target_.Reset();
+        redraw_.failed();
+    }
+    if (!waiting && redraw_.pending()) {
+        if (!SetTimer(hwnd_, kRedrawTimer, 500, nullptr))
+            redraw_ = {};
+    } else if (waiting && !redraw_.pending()) {
+        KillTimer(hwnd_, kRedrawTimer);
     }
 }
 
@@ -997,7 +1071,7 @@ void LauncherWindow::paint() {
 void LauncherWindow::draw_rail(float height, bool uninstalling) {
     const auto language = state_.language;
     draw_rail_light(target_.Get(), {0, 0, kRailWidth, height});
-    draw_mark(d2d_.Get(), target_.Get(), {20, 22, 62, 64});
+    draw_mark(target_.Get(), {16, 19, 64, 67});
     draw_text("Project O\xCA\xBB"
               "ahu",
               brand_format_.Get(), {74, 21, kRailWidth - 8, 46}, kText);
@@ -1084,16 +1158,17 @@ void LauncherWindow::draw_home(D2D1_SIZE_F size) {
     const float room = bottom - kHomeTop;
     const float hero_height = std::clamp(room * 0.50f, 220.0f, 460.0f);
     const D2D1_RECT_F hero{left, kHomeTop, side - kGap, kHomeTop + hero_height};
-    draw_coast(d2d_.Get(), target_.Get(), hero, 14);
+    draw_earth(d2d_.Get(), target_.Get(), pictures_, hero, 14);
+    ring(hero, kEdge, 1.0f, 14);
     const auto* last = history_.last();
     const bool known = last != nullptr && !last->car.empty();
     const float words = hero.right - 28;
     draw_text((known ? kLastCar : kReadyKicker).in(language),
               kicker_format_.Get(),
-              {left + 28, hero.top + 26, words, hero.top + 46}, 0xFFD9A8);
-    draw_text(known ? std::string_view(last->car) : kReadyTitle.in(language),
-              hero_format_.Get(),
-              {left + 28, hero.top + 44, words, hero.top + 94}, 0xFFFFFF);
+              {left + 28, hero.top + 26, words, hero.top + 46}, 0x8CC4FF);
+    draw_title(known ? std::string_view(last->car) : kReadyTitle.in(language),
+               hero_format_.Get(),
+               {left + 28, hero.top + 44, words, hero.top + 94});
     if (last != nullptr) {
         const auto line = local_format(language, "Last game {}",
                                        relative_day(last->start_ms, now_ms(),
@@ -1465,8 +1540,8 @@ void LauncherWindow::draw_wheel(D2D1_SIZE_F size) {
     const float left = kRailWidth + 28;
     const float right = size.width - 24;
     const auto rows = rows_of(state_);
-    draw_text(page_title(Page::wheel).in(language), title_format_.Get(),
-              {left, 22, right, 64}, kText);
+    draw_title(page_title(Page::wheel).in(language), title_format_.Get(),
+               {left, 22, right, 64});
     draw_text((wheel_.assistant() ? kSetupHints : kHints).in(language),
               small_format_.Get(),
               {left, size.height - 40, right, size.height - 12}, kDim);
@@ -1661,10 +1736,15 @@ std::uint64_t LauncherWindow::now_ms() const {
 
 HRESULT LauncherWindow::draw_frame() {
     target_->BeginDraw();
-    target_->SetTransform(D2D1::Matrix3x2F::Identity());
     target_->Clear(D2D1::ColorF(kBackground));
     hits_.clear();
-    const auto size = target_->GetSize();
+    const auto area = target_->GetSize();
+    page_fit_ = fit_page(area.width, area.height);
+    const auto factor = page_fit_.factor;
+    target_->SetTransform(D2D1::Matrix3x2F::Scale(factor, factor));
+    const auto size = D2D1::SizeF(page_fit_.logical(area.width),
+                                  page_fit_.logical(area.height));
+    draw_space(target_.Get(), pictures_, {0, 0, size.width, size.height});
     const auto language = state_.language;
     if (disc_page_.open) {
         draw_disc(size);
@@ -1690,8 +1770,8 @@ HRESULT LauncherWindow::draw_frame() {
     }
     const float left = kRailWidth + 28;
     const float right = size.width - kHelpWidth - 28;
-    draw_text(page_title(state_.page).in(language), title_format_.Get(),
-              {left, 22, right, 64}, kText);
+    draw_title(page_title(state_.page).in(language), title_format_.Get(),
+               {left, 22, right, 64});
     if (!uninstalling)
         draw_text(update_line(state_), small_format_.Get(),
                   {left, 64, size.width - 24, 90}, kDim);
@@ -1781,6 +1861,39 @@ void LauncherWindow::keep_unreadable_options(const std::string& reason) {
     options_writable_ = moved;
 }
 
+// Another program holds the file, or keeps it closed to us: it may read well
+// later. Anything else (too large, a link) never would.
+bool held_by_another(const std::filesystem::path& file) {
+    const HANDLE handle = CreateFileW(
+        file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle != INVALID_HANDLE_VALUE) {
+        CloseHandle(handle);
+        return false;
+    }
+    const auto failure = GetLastError();
+    return failure == ERROR_SHARING_VIOLATION ||
+           failure == ERROR_LOCK_VIOLATION || failure == ERROR_ACCESS_DENIED;
+}
+
+// Options held at the opening, read again before they are changed or played
+// with: the defaults shown until then never replace them.
+void LauncherWindow::read_held_options() {
+    if (!options_unread_)
+        return;
+    std::string text;
+    std::string error;
+    if (!read_small_file(options_file_, 64 * 1024, text, error))
+        return;
+    options_unread_ = false;
+    options_writable_ = true;
+    std::string unreadable;
+    values_ = OptionValues::read(text, unreadable);
+    if (!unreadable.empty())
+        keep_unreadable_options(unreadable);
+    log("options read again");
+}
+
 bool LauncherWindow::save_options() {
     if (!options_writable_)
         return false;
@@ -1855,6 +1968,11 @@ void LauncherWindow::change_language(Language language) {
 void LauncherWindow::carry_out(const Effect& effect) {
     switch (effect.kind) {
     case EffectKind::option_changed:
+        if (options_unread_) {
+            read_held_options();
+            if (!options_unread_)
+                values_.set(effect.option_id, effect.value);
+        }
         save_options();
         if (effect.option_id == "display.direct" && !state_.game_running &&
             capabilities_.has("direct-auto")) {
@@ -2011,12 +2129,11 @@ void LauncherWindow::draw_disc(D2D1_SIZE_F size) {
     // One column in the middle, the mark of the project above it.
     const auto width = std::min(size.width - 84.0f, 980.0f);
     const auto left = (size.width - width) / 2, right = left + width;
-    draw_rail_light(target_.Get(), {0, 0, size.width, size.height});
-    draw_mark(d2d_.Get(), target_.Get(), {left, 26, left + 42, 68});
+    draw_mark(target_.Get(), {left, 23, left + 48, 71});
     draw_text("PROJECT O\xCA\xBB"
               "AHU",
               kicker_format_.Get(), {left + 58, 23, right, 43}, kAccent);
-    draw_text(
+    draw_title(
         page.first_install
             ? (std::string(
                   Text{"Installer Project Oʻahu", "Install Project Oʻahu"}.in(
@@ -2024,7 +2141,7 @@ void LauncherWindow::draw_disc(D2D1_SIZE_F size) {
             : std::string(Text{"Installer le jeu depuis ma copie",
                                "Install the game from my copy"}
                               .in(page.locale)),
-              title_format_.Get(), {left + 58, 37, right, 78}, kText);
+        title_format_.Get(), {left + 58, 37, right, 78});
     const bool running = page.view == DiscPage::View::running;
     draw_text(page.hint(), body_format_.Get(),
               {left, 92, right, running ? 135.0f : 158.0f},
@@ -2091,6 +2208,13 @@ void LauncherWindow::begin_discovery() {
         disc_worker_ = std::thread([this, root = disc_page_.request.launcher] {
             try {
                 discovery_ = disc::discover(root, disc_cancel_);
+                preview_ = {};
+                if (!discovery_.choices.empty()) {
+                    const auto& source = discovery_.choices.front().source;
+                    if (source != source.root_path() &&
+                        is_plain_directory(source))
+                        preview_ = disc::preview_copy(source, disc_cancel_);
+                }
                 if (!disc_cancel_) {
                     suggested_extraction_ = disc::suggest_extraction(root);
                 }
@@ -2115,7 +2239,9 @@ void LauncherWindow::poll_disc() {
             return;
         }
         auto& page = disc_page_;
-        if (page.view == DiscPage::View::searching) {
+        if (page.checking_copy) {
+            page.previewed(disc_cancel_ ? disc::CopyPreview{} : preview_);
+        } else if (page.view == DiscPage::View::searching) {
             if (!disc_cancel_ && !suggested_extraction_.empty()) {
                 page.request.destination = suggested_extraction_;
                 page.proposed_destination = true;
@@ -2124,6 +2250,10 @@ void LauncherWindow::poll_disc() {
                                          : std::move(discovery_));
             if (page.first_install)
                 page.choose_root(page.request.launcher);
+            if (!page.request.source.empty() &&
+                page.request.source != page.request.source.root_path() &&
+                is_plain_directory(page.request.source))
+                page.previewed(preview_);
         } else {
             page.finish(disc_result_);
             if (page.automatic && !disc_cancel_ &&
@@ -2156,7 +2286,19 @@ void LauncherWindow::disc_input(Input value) {
             return;
         }
     }
-    if (action == DiscPage::Action::install) {
+    if (action == DiscPage::Action::preview) {
+        disc_done_ = false;
+        disc_cancel_ = false;
+        page.cursor = 0;
+        try {
+            disc_worker_ = std::thread([this, source = page.request.source] {
+                preview_ = disc::preview_copy(source, disc_cancel_);
+                disc_done_ = true;
+            });
+        } catch (...) {
+            page.previewed({});
+        }
+    } else if (action == DiscPage::Action::install) {
         if (game_folder_)
             page.request.known_game = *game_folder_;
         page.request.create_destination = page.proposed_destination;
@@ -2313,6 +2455,7 @@ void LauncherWindow::start_update(bool apply) {
     invalidate();
     const bool automatic = automatic_updates_;
     worker_ = std::thread([this, apply, automatic] {
+        const auto started_at = GetTickCount64();
         CheckOutcome check;
         std::optional<ApplyOutcome> applied;
         try {
@@ -2342,6 +2485,24 @@ void LauncherWindow::start_update(bool apply) {
         }
         {
             const std::lock_guard lock(mutex_);
+            const bool network =
+                check.status == CheckStatus::network_error ||
+                (applied && applied->status == ApplyStatus::network_error);
+            const bool ok =
+                !network && check.status != CheckStatus::local_error &&
+                check.status != CheckStatus::refused &&
+                (!applied || applied->status == ApplyStatus::applied ||
+                 applied->status == ApplyStatus::nothing_to_apply);
+            report_stage(context_.updater.log, "update", ok, started_at);
+            if (!ok && context_.updater.log) {
+                const auto& reason = applied ? applied->detail : check.detail;
+                if (classified_failure(reason).starts_with("OAHU-AV"))
+                    context_.updater.log->line("update not applied: " + reason);
+                else
+                    context_.updater.log->line(
+                        network ? "OAHU-C1 update failed"
+                                : "OAHU-C2 update not applied");
+            }
             check_result_ = std::move(check);
             apply_result_ = std::move(applied);
         }
@@ -2379,6 +2540,12 @@ void LauncherWindow::finish_update() {
     }
     if (!check)
         return;
+    const auto& reason = applied ? applied->detail : check->detail;
+    if (!closing_ && classified_failure(reason).starts_with("OAHU-AV"))
+        report_dialog(widen(local_format(state_.language,
+                                         "Update failed: version {} kept",
+                                         to_string(context_.installed))),
+                      state_.language, reason, context_.root);
     auto& update = state_.update;
     // Only a release on offer replaces the version and notes shown: never a
     // refused, older or current one.
@@ -2479,12 +2646,22 @@ void LauncherWindow::finish_player_check() {
     }
     if (!checked || checked->reason == "cancelled")
         return;
+    player_retry_ = false;
+    if (!checked->can_play &&
+        !antivirus_notice(state_.language, checked->message).empty()) {
+        if (checked->reason == "player-not-started")
+            checked->code = classified_failure(checked->message);
+        if (context_.updater.log)
+            context_.updater.log->line("player check rejected: " +
+                                       checked->message);
+        report_dialog(widen(kPlayNotStarted.in(state_.language)),
+                      state_.language, checked->message, context_.root);
+    }
     capabilities_.names = checked->capabilities;
     declare_launcher_capabilities();
     state_.play_available = checked->can_play;
     state_.can_install_disc = false;
     state_.prepare_needed = false;
-    player_retry_ = false;
     switch (play_gate(checked->can_play, checked->reason, checked->code)) {
     case PlayGate::play:
         state_.play_reason = {};
@@ -2603,7 +2780,7 @@ void LauncherWindow::start_session() {
     if (disc_page_.open)
         return;
     if (preparing_shaders_ || closing_ || state_.game_running ||
-        !state_.play_available)
+        state_.preparing || !state_.play_available)
         return;
     if (updating_) {
         play_after_update_ = true; // "Updating, then playing"
@@ -2625,6 +2802,7 @@ void LauncherWindow::start_session() {
         invalidate();
         return;
     }
+    read_held_options();
     // The screen as it is now.
     measure_screen();
     preparing_shaders_ = true;
@@ -2641,53 +2819,98 @@ void LauncherWindow::start_session() {
         values_.value(*close_on_play) == "on" &&
         option_state(*close_on_play, Target::retail_166a, capabilities_)
             .enabled;
-    PlayStart started;
-    if (options)
-        started = start_play(context_.root,
-                             version_folder(context_.root, context_.installed),
-                             *options, false);
-    else
-        started.error = error;
-    if (!started.process) {
-        if (context_.updater.log != nullptr)
-            context_.updater.log->line("session not started: " + started.error);
+    const auto started_at = GetTickCount64();
+    player_retry_ = false;
+    verification_error_.clear();
+    verification_done_ = false;
+    if (options) {
+        state_.preparing = true;
         state_.play_available = false;
-        state_.play_reason = kPlayNotStarted;
-        player_retry_ = true;
         invalidate();
-        return;
+        try {
+            verify_worker_ = std::thread([this, window = hwnd_] {
+                try {
+                    LaunchReads sharing(context_.updater.log);
+                    const auto ready = verify_version_folder(
+                        context_.updater, context_.installed,
+                        context_.installed_sequence);
+                    if (!ready.ok)
+                        verification_error_ = "folder: " + ready.detail;
+                } catch (...) {
+                    verification_error_ = "folder: verification failed";
+                }
+                verification_done_ = true;
+                PostMessageW(window, kPlayVerified, 0, 0);
+            });
+        } catch (...) {
+            state_.preparing = false;
+            verification_error_ = "folder: cannot start verification";
+        }
     }
-    if (context_.updater.log != nullptr)
-        context_.updater.log->line("session started, report " +
-                                   narrow(started.report.wstring()));
-    // The options of this launch: the next one counts its changes from them
-    // once this session ended normally.
-    const auto retained =
-        retained_options(Target::retail_166a, selected, capabilities_);
-    if (!hold_launched_options(context_.root, Target::retail_166a, *options,
-                               retained, started.report, error) &&
-        context_.updater.log != nullptr)
-        context_.updater.log->line("launched options not held: " + error);
-    if (close) {
-        // The window goes as it always did; the launcher stays without it
-        // until the session ends, for the games of the home page and the
-        // Discord presence, then closes.
-        ShowWindow(hwnd_, SW_HIDE);
-        close_after_session_ = true;
-        log("window closed: the launcher follows the session");
-    }
-    session_process_ = static_cast<HANDLE>(started.process->process);
-    session_report_ = started.report;
-    session_start_ms_ = unix_ms_now();
-    presence_missing_said_ = false;
-    session_tick_ = GetTickCount64();
-    live_pid_ = 0;
-    live_state_.reset();
-    live_game_folder_.clear();
-    presence_tried_ = false;
-    state_.game_running = true;
-    SetTimer(hwnd_, kSessionTimer, 1000, nullptr);
-    invalidate();
+    pending_play_ = [this, selected, options, close, started_at,
+                     error]() mutable {
+        PlayStart started;
+        if (!options)
+            started.error = error;
+        else if (!verification_error_.empty())
+            started.error = verification_error_;
+        else
+            started =
+                start_play(context_.root,
+                           version_folder(context_.root, context_.installed),
+                           *options, false);
+        report_stage(context_.updater.log, "start", bool(started.process),
+                     started_at);
+        if (!started.process) {
+            if (context_.updater.log != nullptr)
+                context_.updater.log->line("session not started: " +
+                                           started.error);
+            if (started.error.starts_with("folder:") ||
+                !antivirus_notice(state_.language, started.error).empty())
+                report_dialog(widen(kPlayNotStarted.in(state_.language)),
+                              state_.language, started.error, context_.root);
+            state_.play_available = false;
+            state_.play_reason = kPlayNotStarted;
+            player_retry_ =
+                antivirus_notice(state_.language, started.error).empty();
+            invalidate();
+            return;
+        }
+        if (context_.updater.log != nullptr)
+            context_.updater.log->line("session started, report " +
+                                       narrow(started.report.wstring()));
+        // The options of this launch: the next one counts its changes from them
+        // once this session ended normally.
+        const auto retained =
+            retained_options(Target::retail_166a, selected, capabilities_);
+        if (!hold_launched_options(context_.root, Target::retail_166a, *options,
+                                   retained, started.report, error) &&
+            context_.updater.log != nullptr)
+            context_.updater.log->line("launched options not held: " + error);
+        if (close) {
+            // The window goes as it always did; the launcher stays without it
+            // until the session ends, for the games of the home page and the
+            // Discord presence, then closes.
+            ShowWindow(hwnd_, SW_HIDE);
+            close_after_session_ = true;
+            log("window closed: the launcher follows the session");
+        }
+        session_process_ = static_cast<HANDLE>(started.process->process);
+        session_report_ = started.report;
+        expect_live_ = expects_live_session(selected, capabilities_);
+        session_start_ms_ = unix_ms_now();
+        presence_missing_said_ = false;
+        session_tick_ = GetTickCount64();
+        live_pid_ = 0;
+        live_state_.reset();
+        live_game_folder_.clear();
+        presence_tried_ = false;
+        state_.game_running = true;
+        SetTimer(hwnd_, kSessionTimer, 1000, nullptr);
+        invalidate();
+    };
+    if (!verify_worker_.joinable())
+        SendMessageW(hwnd_, kPlayVerified, 0, 0);
 }
 
 // The gameplay page, on the row that says what is wrong with the folder and
@@ -2742,6 +2965,7 @@ void LauncherWindow::start_prepare() {
     const auto places = context_.places;
     const auto version = to_string(context_.installed);
     prepare_worker_ = std::thread([this, root, folder, places, version, game] {
+        const auto started_at = GetTickCount64();
         PlayerReport report;
         try {
             report = prepare_game(root, folder, false, &closing_, game);
@@ -2756,6 +2980,8 @@ void LauncherWindow::start_prepare() {
         }
         {
             const std::lock_guard lock(mutex_);
+            report_stage(context_.updater.log, "prepare", report.result == "ok",
+                         started_at);
             prepare_result_ = std::move(report);
         }
         PostMessageW(hwnd_, kPrepared, 0, 0);
@@ -2853,6 +3079,8 @@ void LauncherWindow::poll_session() {
         end_session(false);
         return;
     }
+    if (!expect_live_)
+        return;
     follow_game();
     // The Discord status, once the player wrote its live record of the
     // session started here: the game process, its private Documents.
@@ -2980,9 +3208,10 @@ void LauncherWindow::end_session(bool closing) {
     if (state_.page == Page::games && !state_.game_open)
         list_games();
     // The player's live record of the session goes with it.
-    if (own && !session_report_.empty())
+    if (own && expect_live_ && !session_report_.empty())
         DeleteFileW(live_session_path(session_report_).c_str());
     session_report_.clear();
+    expect_live_ = false;
     // A session followed from elsewhere ends with its game: its player may
     // still be writing the report, which the next Play then reads.
     settle_launches(own);
@@ -3026,6 +3255,32 @@ void LauncherWindow::show_last_session(const PlayerReport& report) {
     if (!renderer_fr_.empty() && report.result == "ok") {
         line.fr = renderer_fr_ + " " + line.fr;
         line.en = renderer_en_ + " " + line.en;
+    }
+    if (!report.diagnostic.empty() && report.result != "alarm") {
+        const auto key = report.diagnostic == "D1"
+                             ? "No image. The original game's licence may be "
+                               "involved. Try the 64-bit client."
+                         : report.diagnostic == "D3H"
+                             ? "Game stopped responding. Try the standard "
+                               "renderer and create a report."
+                         : report.diagnostic == "D3"
+                             ? "Game closed unexpectedly. Try the standard "
+                               "renderer and create a report."
+                         : report.diagnostic == "D2"
+                             ? "Library initialization failed (0xc0000142). "
+                               "Check the game files and create a report."
+                         : report.diagnostic == "D2B"
+                             ? "Invalid library format (0xc000007b). Repair "
+                               "the game files and create a report."
+                         : report.diagnostic == "D4"
+                             ? "Missing library (0xc0000135). Check the game "
+                               "installation and create a report."
+                             : "Library refused. Repair from the signed ZIP "
+                               "and create a report.";
+        const auto prefix = "OAHU-" + report.diagnostic + " ";
+        line.fr = prefix + std::string(translated(Language::french, key));
+        line.en = prefix + std::string(translated(state_.language, key));
+        log(prefix + report.explanation);
     }
     last_session_fr_ = std::move(line.fr);
     last_session_en_ = std::move(line.en);
@@ -3502,9 +3757,30 @@ void LauncherWindow::write_health() {
     content.text("version", to_string(context_.installed));
     content.number("pid", GetCurrentProcessId());
     std::string error;
-    if (!write_file_atomically(*context_.health_file, content.str(), error) &&
-        context_.updater.log != nullptr)
-        context_.updater.log->line("health not written: " + error);
+    if (!write_file_atomically(*context_.health_file, content.str(), error)) {
+        log("health not written: " + error);
+        return;
+    }
+    // The bootstrap holds the root mutex until it has written its verdict.
+    // Wait off the window thread, including the last few ms before it exits.
+    refresh_worker_ = std::jthread(
+        [this, config = context_.updater, version = context_.installed]() {
+            std::string detail;
+            for (int i = 0; i < 30; ++i) {
+                Sleep(150);
+                if (program_running_under(config.root))
+                    continue;
+                InstallState observed;
+                if (load_state(config.root, observed, detail) &&
+                    observed.state == SlotState::confirmed &&
+                    refresh_starter(config, version, detail)) {
+                    refreshed_ = true;
+                    return;
+                }
+            }
+            if (config.log)
+                config.log->line("post-trial refresh deferred: " + detail);
+        });
 }
 
 LRESULT CALLBACK LauncherWindow::procedure(HWND window, UINT message,
@@ -3528,7 +3804,10 @@ LRESULT CALLBACK LauncherWindow::procedure(HWND window, UINT message,
 LRESULT LauncherWindow::handle(UINT message, WPARAM wparam, LPARAM lparam) {
     // A nested message loop keeps paints and system notifications flowing.
     // It must not re-enter Play (including through controller polling).
-    if (preparing_shaders_) {
+    if (message == WM_TIMER && wparam == kPadTimer &&
+        verify_worker_.joinable() && verification_done_)
+        return SendMessageW(hwnd_, kPlayVerified, 0, 0);
+    if (preparing_shaders_ || verify_worker_.joinable()) {
         if (message == WM_KEYDOWN || message == WM_LBUTTONDOWN ||
             message == WM_MOUSEWHEEL ||
             (message == WM_TIMER && wparam == kPadTimer))
@@ -3542,9 +3821,18 @@ LRESULT LauncherWindow::handle(UINT message, WPARAM wparam, LPARAM lparam) {
         return 0;
     case WM_DPICHANGED: {
         const auto* suggested = reinterpret_cast<const RECT*>(lparam);
-        SetWindowPos(hwnd_, nullptr, suggested->left, suggested->top,
-                     suggested->right - suggested->left,
-                     suggested->bottom - suggested->top,
+        RECT work = *suggested;
+        MONITORINFO info{};
+        info.cbSize = sizeof(info);
+        if (!IsZoomed(hwnd_) && !IsIconic(hwnd_) &&
+            GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST),
+                            &info))
+            work = info.rcWork;
+        const auto x = fit_dpi_span(suggested->left, suggested->right,
+                                    work.left, work.right);
+        const auto y = fit_dpi_span(suggested->top, suggested->bottom, work.top,
+                                    work.bottom);
+        SetWindowPos(hwnd_, nullptr, x.origin, y.origin, x.extent, y.extent,
                      SWP_NOZORDER | SWP_NOACTIVATE);
         if (target_) {
             const auto dpi = static_cast<float>(HIWORD(wparam));
@@ -3565,11 +3853,36 @@ LRESULT LauncherWindow::handle(UINT message, WPARAM wparam, LPARAM lparam) {
     }
     case WM_ERASEBKGND:
         return 1;
+    case WM_SHOWWINDOW:
+        if (wparam)
+            invalidate();
+        break;
+    case WM_POWERBROADCAST:
+        if (wparam == PBT_APMRESUMEAUTOMATIC ||
+            wparam == PBT_APMRESUMESUSPEND) {
+            invalidate();
+            return TRUE;
+        }
+        if (wparam == PBT_POWERSETTINGCHANGE && lparam) {
+            const auto* change =
+                reinterpret_cast<const POWERBROADCAST_SETTING*>(lparam);
+            if (IsEqualGUID(change->PowerSetting,
+                            GUID_SESSION_DISPLAY_STATUS) &&
+                change->DataLength == sizeof(DWORD)) {
+                DWORD status{};
+                std::memcpy(&status, change->Data, sizeof(status));
+                if (redraw_.display_returned(status))
+                    invalidate();
+                return TRUE;
+            }
+        }
+        break;
     case WM_DISPLAYCHANGE:
         // A screen plugged, removed or set to another mode: the choices of
         // resolution follow.
         if (state_.page != Page::uninstall)
             measure_screen();
+        invalidate();
         return 0;
     case WM_CLOSE:
         if (disc_worker_.joinable()) {
@@ -3633,12 +3946,28 @@ LRESULT LauncherWindow::handle(UINT message, WPARAM wparam, LPARAM lparam) {
         return 0;
     case WM_LBUTTONDOWN: {
         const float factor = scale();
-        click(static_cast<float>(static_cast<short>(LOWORD(lparam))) / factor,
-              static_cast<float>(static_cast<short>(HIWORD(lparam))) / factor);
+        const auto logical = [&](short pixel) {
+            return page_fit_.logical(static_cast<float>(pixel) / factor);
+        };
+        click(logical(static_cast<short>(LOWORD(lparam))),
+              logical(static_cast<short>(HIWORD(lparam))));
         return 0;
     }
     case WM_TIMER:
-        if (wparam == kPadTimer) {
+        if (wparam == kRedrawTimer) {
+            if (!redraw_.pending())
+                return 0;
+            if (IsIconic(hwnd_) || !IsWindowVisible(hwnd_)) {
+                // WM_SIZE / WM_SHOWWINDOW will invalidate on restore.
+                KillTimer(hwnd_, kRedrawTimer);
+                redraw_ = {};
+            } else if (redraw_.poll(hwnd_target_ &&
+                                    hwnd_target_->CheckWindowState() ==
+                                        D2D1_WINDOW_STATE_OCCLUDED)) {
+                KillTimer(hwnd_, kRedrawTimer);
+                invalidate();
+            }
+        } else if (wparam == kPadTimer) {
             poll_disc();
             if (closing_)
                 return 0;
@@ -3684,6 +4013,20 @@ LRESULT LauncherWindow::handle(UINT message, WPARAM wparam, LPARAM lparam) {
     case kUpdateDone:
         finish_update();
         return 0;
+    case kPlayVerified: {
+        if (!pending_play_ ||
+            (verify_worker_.joinable() && !verification_done_))
+            return 0;
+        if (verify_worker_.joinable())
+            verify_worker_.join();
+        state_.preparing = false;
+        state_.play_available = true;
+        auto launch = std::move(pending_play_);
+        pending_play_ = nullptr;
+        if (!closing_)
+            launch();
+        return 0;
+    }
     case kPlayerChecked:
         finish_player_check();
         return 0;
@@ -3716,6 +4059,9 @@ LRESULT LauncherWindow::handle(UINT message, WPARAM wparam, LPARAM lparam) {
         if (painted_)
             write_health();
         closing_ = true;
+        if (display_notice_)
+            UnregisterPowerSettingNotification(display_notice_);
+        KillTimer(hwnd_, kRedrawTimer);
         KillTimer(hwnd_, kPadTimer);
         KillTimer(hwnd_, kHealthTimer);
         PostQuitMessage(0);
@@ -3784,16 +4130,23 @@ int LauncherWindow::run() {
         log("wheel setup not read: " + wheel);
     std::string text;
     std::string error;
-    if (path_exists(options_file_)) {
-        // A file that exists but cannot be read is set aside, like one that
-        // cannot be understood: it is never written over.
-        if (read_small_file(options_file_, 64 * 1024, text, error)) {
+    const auto attributes = GetFileAttributesW(options_file_.c_str());
+    const auto failure =
+        attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+    if (failure != ERROR_FILE_NOT_FOUND && failure != ERROR_PATH_NOT_FOUND) {
+        if (read_small_file(options_file_, 64 * 1024, text, error, 20)) {
             std::string unreadable;
             values_ = OptionValues::read(text, unreadable);
             if (!unreadable.empty())
                 keep_unreadable_options(unreadable);
         } else {
-            keep_unreadable_options(error);
+            if (held_by_another(options_file_)) {
+                options_unread_ = true;
+                options_writable_ = false;
+                log("options left in place, not saved: " + error);
+            } else {
+                keep_unreadable_options(error);
+            }
         }
     }
     state_.language = choose_language(
@@ -3820,7 +4173,7 @@ int LauncherWindow::run() {
     if (!create_resources()) {
         const std::wstring message =
             widen(kDirect2dUnavailable.in(state_.language));
-        MessageBoxW(nullptr, message.c_str(), kTitle, MB_OK | MB_ICONERROR);
+        report_dialog(message, state_.language, "OAHU-E2", context_.root);
         return 3;
     }
     // Progress of a download reaches the window ten times a second at most;
@@ -3836,8 +4189,14 @@ int LauncherWindow::run() {
             PostMessageW(hwnd_, kUpdateProgress, 0, 0);
         }
     };
-    if (!open_window(class_name))
+    const auto start_window = GetTickCount64();
+    const bool opened = open_window(class_name);
+    report_stage(context_.updater.log, "window", opened, start_window);
+    if (!opened) {
+        report_dialog(widen(kDirect2dUnavailable.in(state_.language)),
+                      state_.language, "OAHU-E2", context_.root);
         return 3;
+    }
     find_local_choices();
     // Opened during a game of this installation: followed until it ends,
     // updates looked for afterwards (start_update defers them).
@@ -3859,6 +4218,9 @@ int LauncherWindow::run() {
         DispatchMessageW(&message);
     }
     closing_ = true;
+    if (verify_worker_.joinable())
+        verify_worker_.join();
+    pending_play_ = nullptr;
     if (worker_.joinable())
         worker_.join();
     if (player_worker_.joinable())
@@ -3868,12 +4230,26 @@ int LauncherWindow::run() {
     if (search_worker_.joinable())
         search_worker_.join();
     end_session(true);
+    if (refresh_worker_.joinable()) {
+        refresh_worker_.join();
+        if (!refreshed_) {
+            std::string detail;
+            if (!refresh_starter(context_.updater, context_.installed, detail))
+                log("post-trial refresh on close: " + detail);
+        }
+    }
     if (restart_after_close_) {
         auto child = start_child(context_.bootstrap, {}, false, error);
         if (child)
             close_child(*child);
-        else if (context_.updater.log != nullptr)
-            context_.updater.log->line("restart failed: " + error);
+        else {
+            if (context_.updater.log != nullptr)
+                context_.updater.log->line("restart failed: " + error);
+            report_dialog(
+                widen(translated(state_.language,
+                                 "This installation could not be opened.")),
+                state_.language, error, context_.root);
+        }
     }
     return 0;
 }
@@ -3905,7 +4281,12 @@ bool LauncherWindow::open_window(const std::wstring& class_name) {
     window_class.lpfnWndProc = &LauncherWindow::procedure;
     window_class.hInstance = instance;
     window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    window_class.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    window_class.hIcon = static_cast<HICON>(LoadImageW(
+        instance, L"OAHU_ICON", IMAGE_ICON, GetSystemMetrics(SM_CXICON),
+        GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+    window_class.hIconSm = static_cast<HICON>(LoadImageW(
+        instance, L"OAHU_ICON", IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+        GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
     window_class.lpszClassName = class_name.c_str();
     if (RegisterClassExW(&window_class) == 0)
         return false;
@@ -3921,6 +4302,8 @@ bool LauncherWindow::open_window(const std::wstring& class_name) {
                     nullptr, instance, this);
     if (hwnd_ == nullptr)
         return false;
+    display_notice_ = RegisterPowerSettingNotification(
+        hwnd_, &GUID_SESSION_DISPLAY_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE);
     dark_title(hwnd_);
     ShowWindow(hwnd_, SW_SHOWNORMAL);
     UpdateWindow(hwnd_);
@@ -3955,7 +4338,7 @@ int LauncherWindow::run_uninstall(const std::wstring& class_name) {
     if (!create_resources()) {
         const std::wstring message =
             widen(kDirect2dUnavailable.in(state_.language));
-        MessageBoxW(nullptr, message.c_str(), kTitle, MB_OK | MB_ICONERROR);
+        report_dialog(message, state_.language, "OAHU-E2", context_.root);
         return 3;
     }
     if (!open_window(class_name))
@@ -4113,7 +4496,7 @@ Language system_language() { return choose_language("auto", user_languages()); }
 void show_message(std::string_view french, std::string_view english) {
     const std::wstring message =
         widen(Text{french, english}.in(system_language()));
-    MessageBoxW(nullptr, message.c_str(), kTitle, MB_OK | MB_ICONERROR);
+    report_dialog(message, system_language(), "OAHU-ERR");
 }
 
 void show_message(const Text& text) { show_message(text.fr, text.en); }

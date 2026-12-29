@@ -108,3 +108,13 @@ Code: `include/tdur/launcher/options.hpp`, `include/tdur/launcher/ui_model.hpp`,
   installation, and another edition may differ.
 - In both cases, a folder chosen from the home page is shown on the Gameplay
   page before anything is prepared. This path has no automatic test.
+
+## After the screen was turned off
+
+Before this fix, `LauncherWindow::paint` validated the paint when `EndDraw` succeeded. A lost target was released without asking for a new paint. `WM_DISPLAYCHANGE` updated the resolutions, and nothing told the window that the screen was back. A window could then stay without another chance to draw until someone used it.
+
+Microsoft describes how the [window buffer is presented](https://learn.microsoft.com/en-us/windows/win32/api/d2d1/nn-d2d1-id2d1hwndrendertarget) and the particular behavior of [CheckWindowState](https://learn.microsoft.com/en-us/windows/win32/api/d2d1/nf-d2d1-id2d1hwndrendertarget-checkwindowstate). After a hidden end of draw, the first read still reports occlusion even if the window is visible again. It only arms a later check. The timer draws nothing during occlusion. Every 500 ms it reads the state again, then stops and invalidates once when the window is back. A normal paint, minimizing or hiding the window also stops the check. An unusable target is released and gets a single delayed attempt until the next success.
+
+Turning the screen off does not guarantee a Direct2D occlusion. The window [subscribes](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerpowersettingnotification) to [GUID_SESSION_DISPLAY_STATUS](https://learn.microsoft.com/en-us/windows/win32/power/power-setting-guids) and asks for a paint when the display is back, even dimmed. Leaving sleep, a configuration change and showing the window again also invalidate the surface. If the subscription fails, these messages and the occlusion check remain. No power setting is written.
+
+`launcher_ui_model` simulates a lasting occlusion, its end before or after the first check, a concurrent draw, a repeated failure and the display states. `launcher_window_preview` checks offscreen drawing only. Still to be confirmed: a real window left open with the screen off, then on again without mouse or keyboard, and after hiding and restoring it. These tests establish neither what triggered the earlier white captures nor the result on a physical monitor.

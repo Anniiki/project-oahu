@@ -1,6 +1,7 @@
 #include "perf_panel_font.hpp"
 #include "tdur/mod/perf_panel_core.hpp"
 
+#include <clocale>
 #include <cmath>
 #include <fstream>
 #include <iostream>
@@ -201,6 +202,22 @@ void picture(const char* folder) {
     draw(over, View::full, 1, fonts, image);
 }
 
+void numeric_locale() {
+    // Change only this synthetic process and restore its previous setting.
+    const std::string saved = std::setlocale(LC_NUMERIC, nullptr);
+    const auto* changed = std::setlocale(LC_NUMERIC, "fr-FR");
+    check(changed != nullptr && std::localeconv()->decimal_point[0] == ',',
+          "numeric locale with decimal comma");
+    FrameFigures frames{};
+    frames.valid = true;
+    frames.fps = 60.5;
+    frames.longest_ms = 25.5;
+    const auto line = minute_line(frames, {}, {}, "");
+    std::setlocale(LC_NUMERIC, saved.c_str());
+    check(line.starts_with("fps=60.5 ") && line.ends_with("longest_ms=25.5"),
+          "minute counters use dots in every numeric locale");
+}
+
 void text() {
     const auto known = report(sample(false));
     {
@@ -232,6 +249,7 @@ int main(int count, char** arguments) {
     window();
     limits();
     sizes();
+    numeric_locale();
     text();
     clear_of_the_map();
     picture(count > 1 ? arguments[1] : nullptr);

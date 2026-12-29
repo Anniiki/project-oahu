@@ -3,8 +3,7 @@
 # that nothing has to be installed on a player's machine.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-set(TDUR_LAUNCHER_VERSION "0.1.5" CACHE STRING
-    "Version of the launcher package (MAJOR.MINOR.PATCH)")
+set(TDUR_LAUNCHER_VERSION "${PROJECT_VERSION}")
 
 set(tdur_launcher_core_sources
     basics.cpp
@@ -18,6 +17,7 @@ set(tdur_launcher_core_sources
     game_folder.cpp
     install_root.cpp
     install_state.cpp
+    launch_diagnostic.cpp
     json.cpp
     manifest.cpp
     options.cpp
@@ -70,6 +70,7 @@ function(tdur_launcher_library name)
     target_include_directories(${name} PUBLIC "${PROJECT_SOURCE_DIR}/include")
     target_compile_definitions(${name} PUBLIC
         WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 UNICODE _UNICODE)
+    target_compile_definitions(${name} PRIVATE TDUR_PACKAGE_VERSION="${TDUR_LAUNCHER_VERSION}")
     target_link_libraries(${name} PUBLIC bcrypt winhttp shell32 advapi32 ole32 msi cabinet Virtdisk
         uuid runtimeobject shcore tdur_presence tdur_launcher_game_data tdur_launcher_shaders)
     tdur_compile_options(${name})
@@ -111,7 +112,7 @@ tdur_compile_options(tdur_presence)
 # for the PNG previews of the tests). Options and the player mode are in the
 # core, shared with the test variants.
 set(tdur_launcher_window_sources ui_art.cpp ui_model.cpp ui_window.cpp
-    wheel_page.cpp disc_page.cpp)
+    wheel_page.cpp disc_page.cpp logo.rc window.rc)
 set(tdur_launcher_window_libraries d2d1 dwmapi dwrite xinput windowscodecs ole32
     tdur_launcher_wheel)
 
@@ -135,7 +136,8 @@ target_compile_definitions(tdur_launcher PRIVATE
     TDUR_DISCORD_APPLICATION_ID="${tdur_discord_release}")
 tdur_compile_options(tdur_launcher)
 
-add_executable(tdur_bootstrap WIN32 bootstrap_main.cpp launcher.manifest)
+add_executable(tdur_bootstrap WIN32 bootstrap_main.cpp trusted_keys.cpp launcher.manifest
+    logo.rc)
 set_target_properties(tdur_bootstrap PROPERTIES OUTPUT_NAME ProjetOahu)
 target_link_libraries(tdur_bootstrap PRIVATE tdur_launcher_core)
 tdur_compile_options(tdur_bootstrap)
@@ -154,6 +156,9 @@ if(BUILD_TESTING)
     add_executable(launcher_core_test
         "${PROJECT_SOURCE_DIR}/tests/launcher/launcher_core_test.cpp"
         trusted_keys.cpp)
+    # Keep release URL and signature checks. Only the shell is simulated.
+    target_sources(launcher_core_test PRIVATE uninstall.cpp)
+    target_compile_definitions(launcher_core_test PRIVATE TDUR_TEST_REGISTRATION=1)
     target_link_libraries(launcher_core_test PRIVATE tdur_launcher_core)
     tdur_compile_options(launcher_core_test)
     add_test(NAME launcher_update_core COMMAND launcher_core_test)
@@ -240,3 +245,6 @@ if(BUILD_TESTING)
             --out "${CMAKE_BINARY_DIR}/launcher-window-preview")
     set_tests_properties(launcher_window_preview PROPERTIES TIMEOUT 120)
 endif()
+
+oahu_identity(tdur_launcher tdur_launcher.exe "Launcher and settings")
+oahu_identity(tdur_bootstrap ProjetOahu.exe "Installation and verified startup")

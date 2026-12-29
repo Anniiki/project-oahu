@@ -102,6 +102,20 @@ int run(int argc, wchar_t** argv) {
             save("install-refused");
         }
     }
+    // A 1080 pixel wide portrait screen at 150 %.
+    PreviewRequest portrait;
+    portrait.width = 720;
+    portrait.height = 1160;
+    portrait.update.phase = UpdatePhase::up_to_date;
+    portrait.update.installed = "0.3.0";
+    for (const auto page : {Page::home, Page::graphics}) {
+        portrait.page = page;
+        failures +=
+            write_preview(context, portrait,
+                          out / (page == Page::home ? "home-portrait.png"
+                                                    : "graphics-portrait.png"));
+        ++written;
+    }
     // The home page in the states a player meets around an update.
     PreviewRequest downloading;
     downloading.language = Language::french;

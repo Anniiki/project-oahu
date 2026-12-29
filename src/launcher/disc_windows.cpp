@@ -1102,6 +1102,87 @@ class WindowsPort final : public Port {
     }
 };
 } // namespace
+CopyPreview preview_copy(const Path& source,
+                         const std::atomic<bool>& cancel) try {
+    CopyPreview out;
+    if (cancel || source.root_name().native().size() != 2)
+        return {};
+    const auto drive = GetDriveTypeW(source.root_path().c_str());
+    if ((drive != DRIVE_FIXED && drive != DRIVE_REMOVABLE) ||
+        !plain_chain(source / L"Euro" / L"Bnk"))
+        return {};
+    const auto index = original_files();
+    std::map<Path, bool> parents;
+    for (const auto& [path, file] : index.files) {
+        if (cancel)
+            return {};
+        const bool program = path == "testdriveunlimited.exe";
+        if (!program &&
+            (opaque(path) || spare(path) || path.contains("securom")))
+            continue;
+        const auto location = source / file.name;
+        const auto parent = location.parent_path();
+        auto [it, inserted] = parents.try_emplace(parent, false);
+        if (inserted)
+            it->second = plain_chain(parent);
+        WIN32_FILE_ATTRIBUTE_DATA attr{};
+        if (!it->second) {
+            // Do not probe a child through a junction. Only count a missing
+            // parent as absent when all of its ancestors were plain.
+            Path current = source;
+            bool absent = false;
+            for (const auto& part : file.name.parent_path()) {
+                current /= part;
+                const auto flags = GetFileAttributesW(current.c_str());
+                if (flags == INVALID_FILE_ATTRIBUTES) {
+                    const auto code = GetLastError();
+                    absent = code == ERROR_FILE_NOT_FOUND ||
+                             code == ERROR_PATH_NOT_FOUND;
+                    break;
+                }
+                if ((flags & FILE_ATTRIBUTE_REPARSE_POINT) ||
+                    !(flags & FILE_ATTRIBUTE_DIRECTORY))
+                    break;
+            }
+            if (absent)
+                ++out.missing;
+            else
+                ++out.unreadable;
+        } else if (!GetFileAttributesExW(location.c_str(),
+                                         GetFileExInfoStandard, &attr)) {
+            const auto code = GetLastError();
+            if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND)
+                ++out.missing;
+            else
+                ++out.unreadable;
+        } else if (attr.dwFileAttributes &
+                   (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
+                    FILE_ATTRIBUTE_OFFLINE)) {
+            ++out.unreadable;
+        } else if (attr.nFileSizeHigh || attr.nFileSizeLow != file.size) {
+            ++out.changed;
+            if (program) {
+                out.modified_program = true;
+                out.program_bytes = (std::uint64_t{attr.nFileSizeHigh} << 32) |
+                                    attr.nFileSizeLow;
+            }
+        } else if (program) {
+            FileDigest digest{};
+            std::string error;
+            if (!hash_file(location, digest, error))
+                ++out.unreadable;
+            else if (to_hex(digest.sha256) != index.program_sha256) {
+                ++out.changed;
+                out.modified_program = true;
+            }
+        }
+    }
+    out.valid = !cancel;
+    return out;
+} catch (...) {
+    return {};
+}
+
 Path suggest_extraction(const Path& launcher) {
     const auto parent = launcher.parent_path();
     const auto path = parent / L"TDU Oahu";

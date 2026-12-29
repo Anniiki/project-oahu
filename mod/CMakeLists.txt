@@ -78,7 +78,8 @@ function(tdur_proxy target variant)
         src/cursor_diagnostics.cpp src/crash_handler.cpp src/dinput8_proxy.def
         src/shell_delete.cpp src/shell_delete_core.cpp
         src/loading_probe_core.cpp src/loading_probe_hook.cpp
-        src/stream_fix_core.cpp src/stream_fix_hook.cpp)
+        src/stream_fix_core.cpp src/stream_fix_hook.cpp
+        src/vehicle_fade_core.cpp src/vehicle_fade_hook.cpp)
     target_include_directories(${target} PRIVATE include)
     target_compile_features(${target} PRIVATE cxx_std_23)
     target_compile_options(${target} PRIVATE /W4 /WX /EHsc /std:c++latest)
@@ -306,6 +307,14 @@ target_include_directories(tdur_frametime_recorder_test PRIVATE include)
 target_compile_options(tdur_frametime_recorder_test PRIVATE
     /std:c++latest /W4 /WX /permissive- /utf-8 /EHsc)
 add_test(NAME observation_frametime_statistics COMMAND tdur_frametime_recorder_test)
+# Appearance of a vehicle marked for removal, pure core. No game.
+add_executable(tdur_vehicle_fade_test tests/vehicle_fade_test.cpp
+    src/vehicle_fade_core.cpp)
+target_include_directories(tdur_vehicle_fade_test PRIVATE include)
+target_compile_options(tdur_vehicle_fade_test PRIVATE
+    /std:c++latest /W4 /WX /permissive- /utf-8 /EHsc)
+add_test(NAME observation_vehicle_fade COMMAND tdur_vehicle_fade_test)
+set_tests_properties(observation_vehicle_fade PROPERTIES TIMEOUT 15)
 set_tests_properties(observation_frametime_statistics PROPERTIES TIMEOUT 15)
 foreach(case enabled invalid missing-display missing-installation host-log source-log)
     add_test(NAME observation_frametime_${case}

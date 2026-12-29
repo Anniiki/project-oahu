@@ -290,6 +290,35 @@ bool read_back(IDirect3DDevice9* d, IDirect3DSurface9* target, UINT width,
     return true;
 }
 
+bool queued_static(IDirect3DDevice9* d) {
+    dev::DirectStats start, end;
+    if (!dev::direct_device_stats(d, start))
+        return false;
+    for (unsigned i = 0; i < 12; ++i) {
+        ComPtr<IDirect3DVertexBuffer9> vertex;
+        ComPtr<IDirect3DIndexBuffer9> index;
+        void* p = nullptr;
+        if (FAILED(d->CreateVertexBuffer(256, D3DUSAGE_WRITEONLY, 0,
+                                         D3DPOOL_DEFAULT, &vertex, nullptr)) ||
+            FAILED(d->CreateIndexBuffer(32, 0, D3DFMT_INDEX16, D3DPOOL_MANAGED,
+                                        &index, nullptr)) ||
+            FAILED(vertex->Lock(0, 0, &p, 0)))
+            return false;
+        std::memset(p, 41, 256);
+        if (FAILED(vertex->Unlock()) || FAILED(index->Lock(0, 32, &p, 0)))
+            return false;
+        std::memset(p, 0, 32);
+        if (FAILED(index->Unlock()))
+            return false;
+        // Last public references dropped before the next drain.
+    }
+    return dev::direct_device_stats(d, end) &&
+           end.front_static_created == start.front_static_created + 24 &&
+           end.front_static_fills == start.front_static_fills + 24 &&
+           end.thread_waits <= start.thread_waits + 1 &&
+           end.refusals == start.refusals;
+}
+
 // Our device only, once its refusals were counted: some are wanted here.
 void lock_ways(IDirect3DDevice9* d) {
     d->BeginScene();
@@ -972,15 +1001,15 @@ bool render_frame(IDirect3DDevice9* d, bool msaa, Image& out,
         check(finish.draws - start.draws == 1000 &&
                   finish.raw_conversions - start.raw_conversions == 3 &&
                   finish.raw_bytes - start.raw_bytes == 192 &&
-                  finish.raw_readbacks - start.raw_readbacks == 1,
-              "three raw streams, one readback over 1000 draws");
+                  finish.raw_readbacks == start.raw_readbacks,
+              "three raw streams, no readback over 1000 draws");
         if (FAILED(buffer->Lock(0, 0, &dst, D3DLOCK_READONLY)) ||
             FAILED(buffer->Unlock()) ||
             FAILED(d->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2)))
             return false;
         dev::direct_device_stats(d, finish);
         check(finish.raw_conversions - start.raw_conversions == 3 &&
-                  finish.raw_readbacks - start.raw_readbacks == 1,
+                  finish.raw_readbacks == start.raw_readbacks,
               "read-only lock preserves converted streams");
         if (FAILED(buffer->Lock(0, 0, &dst, 0)))
             return false;
@@ -991,8 +1020,8 @@ bool render_frame(IDirect3DDevice9* d, bool msaa, Image& out,
         dev::direct_device_stats(d, finish);
         check(finish.raw_conversions - start.raw_conversions == 6 &&
                   finish.raw_bytes - start.raw_bytes == 384 &&
-                  finish.raw_readbacks - start.raw_readbacks == 2,
-              "write refreshes three streams with one readback");
+                  finish.raw_readbacks == start.raw_readbacks,
+              "write refreshes three streams without a readback");
         d->SetStreamSource(0, nullptr, 0, 0);
     } else {
         check(d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, raw,
@@ -2399,7 +2428,14 @@ std::string paired_interval;
 std::string last_census;
 bool rendering_confirmed = false;
 bool closing_frame = false;
+std::string texture_close;
+bool lock_twice_named = false;
 void trial_log(const char* event, const char* detail, void*) noexcept {
+    if (std::string_view(event) == "d3d12-direct-resources-closed")
+        texture_close = detail;
+    if (std::string_view(event) == "d3d12-direct-refusal" &&
+        std::string_view(detail).starts_with("LockRect lock-already-locked"))
+        lock_twice_named = true;
     if (std::string_view(event) == "d3d12-direct-road-close")
         closing_frame = std::string_view(detail) == "144 0 0";
     if (std::string_view(event) == "d3d12-direct-rendering-thread")
@@ -2612,6 +2648,12 @@ void trial_presented(bool first, void*) noexcept {
     }
 }
 void trial_destroyed(HWND, void*) noexcept { ++destroyed_calls; }
+int lost_calls = 0;
+HRESULT lost_reason = S_OK;
+void trial_lost(HWND, HRESULT reason, void*) noexcept {
+    ++lost_calls;
+    lost_reason = reason;
+}
 
 // One whole-target clear, read back; true when every pixel is `colour`.
 bool cleared_to(IDirect3DDevice9* d, UINT width, UINT height,
@@ -2713,6 +2755,135 @@ bool released_texture_draw(IDirect3DDevice9* d, UINT width, UINT height,
     return true;
 }
 
+void fixed_texture_state(IDirect3DDevice9* d, IDirect3DTexture9* texture) {
+    d->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+    d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    d->SetVertexShader(nullptr);
+    d->SetPixelShader(nullptr);
+    d->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+    d->SetTexture(0, texture);
+    d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+    d->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    d->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    d->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+    d->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    d->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+    d->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+}
+
+bool texture_lock_contract(IDirect3DDevice9* d, bool threaded) {
+    ComPtr<IDirect3DTexture9> texture, staging;
+    ComPtr<IDirect3DSurface9> mip;
+    if (FAILED(d->CreateTexture(8, 8, 2, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED,
+                                &texture, nullptr)) ||
+        FAILED(texture->GetSurfaceLevel(1, &mip)) ||
+        FAILED(d->CreateTexture(4, 4, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM,
+                                &staging, nullptr)))
+        return false;
+    dev::DirectStats start, finish;
+    D3DLOCKED_RECT first{}, again{};
+    if (!dev::direct_device_stats(d, start) ||
+        FAILED(mip->LockRect(&first, nullptr, 0)) || first.Pitch != 16 ||
+        texture->LockRect(1, &again, nullptr, 0) != D3DERR_INVALIDCALL)
+        return false;
+    std::memset(first.pBits, 0x31, 64);
+    if (FAILED(texture->UnlockRect(1)) ||
+        FAILED(texture->LockRect(1, &again, nullptr, D3DLOCK_NOSYSLOCK)) ||
+        again.Pitch != 16)
+        return false;
+    std::array<unsigned char, 64> expected{};
+    expected.fill(0x31);
+    if (std::memcmp(again.pBits, expected.data(), expected.size()) != 0)
+        return false;
+    std::memset(again.pBits, 0x72, 64);
+    const RECT patch{1, 2, 2, 3};
+    if (FAILED(mip->UnlockRect()) || FAILED(mip->LockRect(&first, &patch, 0)))
+        return false;
+    std::memset(first.pBits, 0xa5, 4);
+    expected.fill(0x72);
+    std::fill_n(expected.begin() + 36, 4, BYTE{0xa5});
+    return SUCCEEDED(mip->UnlockRect()) &&
+           SUCCEEDED(texture->LockRect(1, &again, nullptr, D3DLOCK_READONLY)) &&
+           std::memcmp(again.pBits, expected.data(), expected.size()) == 0 &&
+           SUCCEEDED(texture->UnlockRect(1)) &&
+           SUCCEEDED(staging->LockRect(0, &first, nullptr, 0)) &&
+           SUCCEEDED(staging->UnlockRect(0)) &&
+           dev::direct_device_stats(d, finish) &&
+           finish.refusals == start.refusals + 1 &&
+           finish.front_texture_writes - start.front_texture_writes ==
+               (threaded ? 2U : 0U) &&
+           finish.front_texture_bytes - start.front_texture_bytes ==
+               (threaded ? 128U : 0U);
+}
+
+// Three versions of the same level. The first crossed Reset. The two
+// following uploads, draws and final Release fit below one publication
+// threshold, so a pointer into the shadow cannot stand in for a copy.
+bool texture_versions(IDirect3DDevice9* d, ComPtr<IDirect3DTexture9> texture,
+                      bool threaded) {
+    ComPtr<IDirect3DSurface9> bb;
+    if (!texture || FAILED(d->GetRenderTarget(0, &bb)))
+        return false;
+    fixed_texture_state(d, texture.Get());
+    d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev::DirectStats start, finish;
+    if (!dev::direct_device_stats(d, start) ||
+        (threaded && start.front_texture_max < 64))
+        return false;
+    struct Corner {
+        float x, y, z, rhw;
+        DWORD colour;
+        float u, v;
+    };
+    const auto draw = [&](float left, float right) {
+        const Corner corners[] = {{left, -0.5F, 0.5F, 1, 0xffffffffU, 0, 0},
+                                  {right, -0.5F, 0.5F, 1, 0xffffffffU, 1, 0},
+                                  {left, 149.5F, 0.5F, 1, 0xffffffffU, 0, 1},
+                                  {right, 149.5F, 0.5F, 1, 0xffffffffU, 1, 1}};
+        return SUCCEEDED(d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, corners,
+                                            sizeof(Corner)));
+    };
+    std::string why;
+    const auto paint = [&](std::uint32_t colour) {
+        return fill_texture(
+            texture.Get(), 0, 4,
+            [colour](std::byte* row, UINT) {
+                std::fill_n(reinterpret_cast<std::uint32_t*>(row), 4, colour);
+            },
+            why);
+    };
+    if (FAILED(d->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff000000U, 1.0F, 0)) ||
+        !draw(-0.5F, 49.5F) || !paint(0xff00ff00U) || !draw(49.5F, 99.5F) ||
+        !paint(0xff0000ffU) || !draw(99.5F, 199.5F))
+        return false;
+    if (texture.Detach()->Release() != 0 || FAILED(d->SetTexture(0, nullptr)))
+        return false;
+    d->SetVertexDeclaration(nullptr);
+    if (!dev::direct_device_stats(d, finish))
+        return false;
+    check(finish.thread_waits <= start.thread_waits + 1,
+          "no flush between the three draws, only the counter read "
+          "may wait");
+    if (finish.draws != start.draws + 3 || finish.refusals != start.refusals ||
+        finish.front_texture_writes - start.front_texture_writes !=
+            (threaded ? 2U : 0U) ||
+        finish.front_texture_bytes - start.front_texture_bytes !=
+            (threaded ? 128U : 0U))
+        return false;
+
+    Image image;
+    if (!read_back(d, bb.Get(), 200, 150, image, why))
+        return false;
+    for (std::size_t i = 0; i < image.size(); ++i) {
+        const auto x = i % 200;
+        const auto rgb = x < 50 ? 0xff0000U : x < 100 ? 0x00ff00U : 0x0000ffU;
+        if ((image[i] & 0xffffffU) != rgb)
+            return false;
+    }
+    return true;
+}
+
 // Overlays are drawn without any program. A quad of
 // transformed vertices covers the left half of the target: its texture is
 // modulated by the diffuse colour, to the pixel; alpha test applies.
@@ -2744,20 +2915,7 @@ bool fixed_function_draw(IDirect3DDevice9* d, UINT width, UINT height,
                                {right, -0.5F, 0.5F, 1, 0xffffffffU, 1, 0},
                                {-0.5F, bottom, 0.5F, 1, 0xffffffffU, 0, 1},
                                {right, bottom, 0.5F, 1, 0xffffffffU, 1, 1}};
-    d->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
-    d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-    d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-    d->SetVertexShader(nullptr);
-    d->SetPixelShader(nullptr);
-    d->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
-    d->SetTexture(0, texture.Get());
-    d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
-    d->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
-    d->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
-    d->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
-    d->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
-    d->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
-    d->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    fixed_texture_state(d, texture.Get());
     bool passed = true;
     for (int pass = 0; pass < 2 && passed; ++pass) {
         // Second pass: alpha 128 fails GREATEREQUAL 200, nothing is drawn.
@@ -2998,7 +3156,8 @@ FpuPoints fpu_points(IDirect3D9* factory, HWND window, HWND preserve_window) {
 // Its slope spreads the four sample positions over one, two and three hits.
 bool alpha_trial(IDirect3D9* inner, HWND window,
                  const dev::DirectOptions& source, DWORD behavior,
-                 const wchar_t* flag, bool fail, Image& image) {
+                 const wchar_t* flag, bool fail, Image& image,
+                 bool async = false, bool drop = false) {
     constexpr wchar_t name[] = L"TDUR_ALPHA_SAMPLES";
     if (!SetEnvironmentVariableW(name, flag) &&
         (flag || GetLastError() != ERROR_ENVVAR_NOT_FOUND))
@@ -3009,6 +3168,7 @@ bool alpha_trial(IDirect3D9* inner, HWND window,
     options.render_thread = source.render_thread;
     options.programs = source.programs;
     options.warp_fail_alpha_samples = fail;
+    options.alpha_samples_async = async;
     ComPtr<IDirect3D9> factory;
     factory.Attach(dev::create_direct3d9(inner, options));
     auto p = parameters(window);
@@ -3089,17 +3249,35 @@ bool alpha_trial(IDirect3D9* inner, HWND window,
                SUCCEEDED(d->EndScene());
     };
     if (!draw(ms.Get(), TRUE, TRUE) || !draw(ms.Get(), FALSE, FALSE) ||
-        !draw(resolved.Get(), TRUE, FALSE) || !draw(ms.Get(), TRUE, FALSE) ||
-        FAILED(d->SetRenderTarget(0, resolved.Get())) ||
+        !draw(resolved.Get(), TRUE, FALSE) || !draw(ms.Get(), TRUE, FALSE))
+        return false;
+    dev::DirectStats stats;
+    std::uint64_t waited = 0;
+    if (async) {
+        // The first draw does not wait: ordinary cutout, then the finer one.
+        if (!dev::direct_device_stats(d.Get(), stats) ||
+            stats.alpha_sample_draws || stats.alpha_sample_fallbacks != 1)
+            return false;
+        if (drop)
+            return true; // the device goes with its program under way
+        for (waited = 1; !stats.alpha_sample_draws; ++waited) {
+            Sleep(5);
+            if (waited > 2000 || !draw(ms.Get(), TRUE, FALSE) ||
+                !dev::direct_device_stats(d.Get(), stats))
+                return false;
+        }
+        --waited;
+    }
+    if (FAILED(d->SetRenderTarget(0, resolved.Get())) ||
         FAILED(d->StretchRect(ms.Get(), nullptr, resolved.Get(), nullptr,
                               D3DTEXF_NONE)) ||
         !read_back(d.Get(), resolved.Get(), n, n, image, why, D3DFMT_A8R8G8B8))
         return false;
-    dev::DirectStats stats;
-    if (!dev::direct_device_stats(d.Get(), stats) || stats.draws != 4 ||
-        stats.refusals || stats.skipped_draws ||
+    if (!dev::direct_device_stats(d.Get(), stats) ||
+        stats.draws != 4 + waited || stats.refusals || stats.skipped_draws ||
         stats.alpha_sample_draws != (enabled && !fail ? 1U : 0U) ||
-        stats.alpha_sample_fallbacks != (enabled && fail ? 1U : 0U))
+        stats.alpha_sample_fallbacks !=
+            (async ? waited : (enabled && fail ? 1U : 0U)))
         return false;
     std::array<bool, 256> levels{};
     for (UINT y = 0; y < n; ++y) {
@@ -3149,9 +3327,22 @@ void alpha_trials(IDirect3D9* inner, HWND window, dev::DirectOptions options,
     check(alpha_trial(inner, window, options, behavior, L"0", false, off) &&
               off == original,
           "alpha off: identical BGRA");
+#if TDUR_D3D9DEV_DXC
+    // Not in Win32: its programs come from the DXC cache, and the variant,
+    // compiled by FXC, falls back.
     check(alpha_trial(inner, window, options, behavior, L"1", false, sampled) &&
               sampled != original,
           "alpha 4x: multiple resolved edge levels");
+    Image late;
+    check(alpha_trial(inner, window, options, behavior, L"1", false, late,
+                      true) &&
+              late == sampled,
+          "alpha 4x compiled aside: ordinary cutout first, then the same");
+#endif
+    Image none;
+    check(alpha_trial(inner, window, options, behavior, L"1", false, none, true,
+                      true),
+          "alpha compiled aside: device released before the program");
     check(alpha_trial(inner, window, options, behavior, L"1", true, failed) &&
               failed == original,
           "alpha compilation fallback: identical BGRA");
@@ -3578,6 +3769,8 @@ int main(int argc, char** argv) {
     options.before_reset = trial_before_reset;
     options.after_reset = trial_after_reset;
     options.destroyed = trial_destroyed;
+    options.lost = trial_lost;
+    options.post_mortem = true;
     options.capture_wanted = trial_capture_wanted;
     options.capture_ready = trial_capture_ready;
     ComPtr<IDirect3D9> ours;
@@ -3645,6 +3838,8 @@ int main(int argc, char** argv) {
                 device->Present(nullptr, nullptr, nullptr, nullptr) ==
                     D3DERR_DEVICELOST,
             "road permanent loss with an open command list");
+        check(lost_calls == 1 && FAILED(lost_reason),
+              "the host is told once that the card is gone");
         check(device.Detach()->Release() == 0 && destroyed_calls == 1,
               "road release after removal");
         auto last = parameters(w3);
@@ -3804,6 +3999,9 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(stats.variants_loaded));
     check(stats.refusals == 0 && stats.skipped_draws == 0,
           "no rejections or skipped draws");
+    if (threaded)
+        check(queued_static(device.Get()),
+              "static creations and fills without draining");
     lock_ways(device.Get());
     check((warp ? stats.method_ticks && stats.method_calls
                 : !stats.method_ticks && !stats.method_calls) &&
@@ -4083,10 +4281,34 @@ int main(int argc, char** argv) {
     // Present, then Reset at another size and a cleared frame.
     check(SUCCEEDED(device->Present(nullptr, nullptr, nullptr, nullptr)),
           "Present");
+    ComPtr<IDirect3DTexture9> across_reset;
+    std::string texture_reason;
+    dev::DirectStats before_reset, after_reset;
+    check(SUCCEEDED(device->CreateTexture(4, 4, 1, 0, D3DFMT_A8R8G8B8,
+                                          D3DPOOL_MANAGED, &across_reset,
+                                          nullptr)) &&
+              dev::direct_device_stats(device.Get(), before_reset) &&
+              fill_texture(
+                  across_reset.Get(), 0, 4,
+                  [](std::byte* row, UINT) {
+                      std::fill_n(reinterpret_cast<std::uint32_t*>(row), 4,
+                                  0xffff0000U);
+                  },
+                  texture_reason),
+          "red level before Reset");
     auto p3 = parameters(w2);
     p3.BackBufferWidth = 200;
     p3.BackBufferHeight = 150;
     check(SUCCEEDED(device->Reset(&p3)), "Reset to 200 x 150");
+    check(dev::direct_device_stats(device.Get(), after_reset) &&
+              after_reset.front_texture_writes -
+                      before_reset.front_texture_writes ==
+                  (threaded ? 1U : 0U) &&
+              after_reset.refusals == before_reset.refusals,
+          "pending upload consumed at Reset");
+    check(texture_versions(device.Get(), std::move(across_reset), threaded),
+          "texture kept across Reset, three exact colors without an "
+          "intermediate flush");
     {
         ComPtr<IDirect3DSurface9> bb;
         device->GetRenderTarget(0, &bb);
@@ -4324,8 +4546,13 @@ int main(int argc, char** argv) {
             }
             check(nested, "lock within a lock: same version of the buffer");
         }
-        // Closed with a frame still queued by the application's thread: the
-        // texture it drew with is already given back.
+        check(texture_lock_contract(device.Get(), threaded) && lock_twice_named,
+              "double lock refused, shared level, rectangle and read "
+              "synchronous");
+        dev::DirectStats closing;
+        check(dev::direct_device_stats(device.Get(), closing),
+              "before closing");
+        // Close with the last frame still queued and its texture returned.
         for (int f = 0; f < 3; ++f) {
             ComPtr<IDirect3DTexture9> last;
             device->CreateTexture(8, 8, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED,
@@ -4337,13 +4564,33 @@ int main(int argc, char** argv) {
             device->SetFVF(
                 D3DFVF_XYZ | D3DFVF_NORMAL |
                 (static_cast<DWORD>(f + 1) << D3DFVF_TEXCOUNT_SHIFT));
-            last.Reset();
+            if (f != 2)
+                last.Reset();
             device->Present(nullptr, nullptr, nullptr, nullptr);
+            if (f == 2) {
+                // Both commands follow the last Present and remain
+                // unpublished until the device destructor drains them.
+                std::string reason;
+                check(last &&
+                          fill_texture(
+                              last.Get(), 0, 8,
+                              [](std::byte* row, UINT) {
+                                  std::memset(row, 0x7f, 32);
+                              },
+                              reason) &&
+                          last.Detach()->Release() == 0,
+                      "last upload before destruction");
+            }
         }
         const ULONG left = device.Detach()->Release();
         check(left == 0, "final Release of our device returns 0");
         check(destroyed_calls == 1,
               "destruction callback called once after swap chain");
+        check(texture_close.ends_with(
+                  " front_texture_writes=" +
+                  std::to_string(closing.front_texture_writes +
+                                 (threaded ? 1U : 0U))),
+              "the last upload was handled before the end");
     }
     witness.Reset();
 

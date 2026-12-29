@@ -144,6 +144,29 @@ FolderCheck verify_version_folder(const UpdaterConfig& config,
                                   const Version& version,
                                   std::uint64_t expected_sequence);
 
+// Starts only the bootstrap checked against the installed release.
+std::optional<InstallState> verified_recovery(const UpdaterConfig& config);
+bool refresh_starter(const UpdaterConfig& config, const Version& installed,
+                     std::string& error);
+enum class RootUse { idle, launcher, game };
+RootUse root_use(const std::filesystem::path& root);
+using OpenBootstrap = std::function<bool(const std::filesystem::path&)>;
+bool reopen_installation(
+    const UpdaterConfig& config, const OpenBootstrap& open, std::string& error,
+    const std::filesystem::path& package = {},
+    const std::function<bool()>& consent = {},
+    RootUse (*usage)(const std::filesystem::path&) = root_use,
+    const std::function<bool(const Version&)>& offer = {},
+    bool retry_repair = false);
+
+// Full verification for picking a root and for the optional cleanup.
+bool installed_release(const UpdaterConfig& config, bool cleanup = false);
+bool duplicate_cleanup_safe(const UpdaterConfig& config,
+                            const std::filesystem::path& keep,
+                            const std::filesystem::path& package);
+void clean_installation(const UpdaterConfig& config,
+                        const std::filesystem::path& temp);
+
 // First installation from an unpacked package folder: the envelope
 // oahu-release.json beside the files at their paths.
 struct InstallOutcome {
@@ -154,7 +177,8 @@ InstallOutcome install_from_folder(const UpdaterConfig& config,
                                    const std::filesystem::path& package);
 
 // Keeps the current and previous versions; removes older version folders
-// that carry the marker, and everything left in the staging area.
+// only when the marker and signed contents identify them. Caller holds the
+// lock.
 void apply_retention(const UpdaterConfig& config, const InstallState& state);
 
 } // namespace tdur::launcher

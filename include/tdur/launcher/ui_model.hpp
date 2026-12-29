@@ -16,6 +16,39 @@
 
 namespace tdur::launcher {
 
+// Logical dimensions, after Windows DPI scaling. Preserve the layout on
+// smaller work areas and apply the same inverse to pointer coordinates.
+inline constexpr int kMinimumWidth = 1100;
+inline constexpr int kMinimumHeight = 620;
+struct PageFit {
+    float factor = 1.0f;
+    float logical(float dip) const { return dip / factor; }
+};
+PageFit fit_page(float width, float height);
+
+// Along one axis, constrain only an oversized DPI suggestion. A smaller
+// window may deliberately straddle monitors during a drag.
+struct WindowSpan {
+    long origin;
+    long extent;
+};
+WindowSpan fit_dpi_span(long first, long last, long work_first, long work_last);
+
+// EndDraw can finish while the window is occluded. Check again on a timer,
+// never invalidate in a loop from WM_PAINT. A failed target gets one retry.
+class WindowRedraw {
+  public:
+    void drawn(bool occluded);
+    void failed();
+    bool pending() const { return pending_; }
+    bool poll(bool still_occluded);
+    bool display_returned(unsigned status);
+
+  private:
+    bool pending_ = false;
+    bool retried_ = false;
+};
+
 enum class Page {
     home,
     graphics,

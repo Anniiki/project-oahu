@@ -1,0 +1,107 @@
+#pragma once
+
+// A vehicle marked for removal while it appears stays transparent
+// for ever, yet solid.
+//
+// Read in the game's code: every AI vehicle appears with an opacity of 0
+// (0x00928000) and becomes opaque in [0x013A8464] + 0x164 seconds, by
+// 0x00924C10, called at each update 0x00926560. A vehicle marked for removal
+// (0x00923A90, byte + 0x22E5) with no removal date (+ 0x22E8 < 0) leaves
+// 0x00926560 at once, before 0x00924C10; and 0x00920310 only removes it once
+// its visibility + 0x15C falls to 1.0. Marked during its first seconds and
+// judged visible, it is neither removed nor drawn, and it still collides.
+//
+// NEW POLICY, never a recovered routine: at the entry of 0x00926560, for
+// such a vehicle only, the opacity goes on to 1 with the game's own dates
+// and duration. Nothing else changes: the mark, the removal, the physics and
+// the driver stay the game's. No routine of the game is called. Every byte
+// relied upon is checked before the detour is attached; at the least gap
+// nothing is done and the refusal is logged. TDUR_VEHICLE_FADE=0 leaves the
+// game as it is (comparison trials). ASCII only.
+#include <array>
+#include <cstdint>
+#include <span>
+
+namespace tdur::mod::vehicle_fade {
+
+// From the AI vehicle.
+inline constexpr std::uint32_t Car = 0x21C;       // pointer
+inline constexpr std::uint32_t Kind = 0x224;      // 0 traffic, 1 police...
+inline constexpr std::uint32_t Marked = 0x22E5;   // byte
+inline constexpr std::uint32_t RemoveAt = 0x22E8; // float, < 0: no date
+inline constexpr std::uint32_t OpaqueAt = 0x22EC; // float
+inline constexpr std::uint32_t Fading = 0x22F1;   // byte
+// From the car, then from its display slot.
+inline constexpr std::uint32_t DisplaySlot = 0x39B8; // pointer
+inline constexpr std::uint32_t Opacity = 0x20C0;     // float
+// Traffic limits: pointer cell and duration of the appearance.
+inline constexpr std::uint32_t LimitsCell = 0x013A8464;
+inline constexpr std::uint32_t Duration = 0x164; // float, seconds
+
+struct State {
+    bool marked{};
+    bool fading{};
+    float remove_at{};
+    float opaque_at{};
+    float duration{};
+    float opacity{};
+};
+
+struct Step {
+    bool write{};    // the opacity below must be written
+    float opacity{}; // in [0, 1], never below the current one
+    bool finished{}; // opaque: the appearance is over
+};
+
+// The step for one update at the game time `now`; no write for a vehicle
+// that the game still updates itself, or for values that are not finite.
+[[nodiscard]] Step Advance(const State& state, float now) noexcept;
+
+inline constexpr std::uint32_t UpdateAddress = 0x00926560;
+
+struct Guard {
+    std::uint32_t address;
+    std::span<const std::uint8_t> bytes;
+    const char* name;
+};
+
+inline constexpr std::array<std::uint8_t, 61> UpdateBytes{
+    0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x54, 0xF3, 0x0F,
+    0x10, 0x5D, 0x10, 0x53, 0x8B, 0x5D, 0x08, 0x56, 0x57, 0x8B, 0x7D,
+    0x0C, 0x57, 0x8D, 0x8B, 0xA0, 0x01, 0x00, 0x00, 0x0F, 0x28, 0xC3,
+    0xE8, 0x7A, 0xA6, 0xFF, 0xFF, 0x8A, 0x83, 0xE5, 0x22, 0x00, 0x00,
+    0x84, 0xC0, 0x74, 0x0D, 0x0F, 0x2F, 0x9B, 0xE8, 0x22, 0x00, 0x00,
+    0x0F, 0x83, 0xBE, 0x00, 0x00, 0x00};
+inline constexpr std::array<std::uint8_t, 54> FadeBytes{
+    0x8A, 0x86, 0xF1, 0x22, 0x00, 0x00, 0x84, 0xC0, 0x0F, 0x84, 0x13,
+    0x02, 0x00, 0x00, 0xA1, 0x64, 0x84, 0x3A, 0x01, 0xF3, 0x0F, 0x10,
+    0x0D, 0x5C, 0x16, 0xF4, 0x00, 0xF3, 0x0F, 0x10, 0x90, 0x64, 0x01,
+    0x00, 0x00, 0xF3, 0x0F, 0x10, 0x9E, 0xEC, 0x22, 0x00, 0x00, 0xF3,
+    0x0F, 0x58, 0xD0, 0xF3, 0x0F, 0x58, 0xD1, 0x0F, 0x2F, 0xDA};
+inline constexpr std::array<std::uint8_t, 75> FadeEndBytes{
+    0x8B, 0x86, 0x1C, 0x02, 0x00, 0x00, 0x85, 0xC0, 0x74, 0x08, 0x8B,
+    0x80, 0xB8, 0x39, 0x00, 0x00, 0xEB, 0x02, 0x33, 0xC0, 0x85, 0xC0,
+    0x74, 0x1B, 0xF3, 0x0F, 0x10, 0x05, 0xB8, 0xA9, 0xFA, 0x00, 0x0F,
+    0x2F, 0xC2, 0x73, 0x06, 0xF3, 0x0F, 0x10, 0x44, 0x24, 0x08, 0xF3,
+    0x0F, 0x11, 0x80, 0xC0, 0x20, 0x00, 0x00, 0xF3, 0x0F, 0x10, 0x80,
+    0xC0, 0x20, 0x00, 0x00, 0x0F, 0x2F, 0xC1, 0x72, 0x07, 0xC6, 0x86,
+    0xF1, 0x22, 0x00, 0x00, 0x00, 0x8B, 0xE5, 0x5D, 0xC3};
+inline constexpr std::array<std::uint8_t, 27> RemovalBytes{
+    0x8A, 0x86, 0xE5, 0x22, 0x00, 0x00, 0x84, 0xC0, 0x74,
+    0x3C, 0xF3, 0x0F, 0x10, 0x05, 0xD4, 0xA9, 0xFA, 0x00,
+    0x0F, 0x2F, 0x86, 0x5C, 0x01, 0x00, 0x00, 0x73, 0x20};
+inline constexpr std::array<std::uint8_t, 7> MarkBytes{0xC6, 0x86, 0xE5, 0x22,
+                                                       0x00, 0x00, 0x01};
+
+inline constexpr std::array<Guard, 5> Guards{{
+    {UpdateAddress, UpdateBytes, "update"},
+    {0x00924C19, FadeBytes, "fade"},
+    {0x00924DF3, FadeEndBytes, "fade-end"},
+    {0x009203C1, RemovalBytes, "removal"},
+    {0x00923AD0, MarkBytes, "mark"},
+}};
+
+} // namespace tdur::mod::vehicle_fade
+
+// Process attach, on by default. Never fails the attach; true when armed.
+bool TdurInstallVehicleFade() noexcept;

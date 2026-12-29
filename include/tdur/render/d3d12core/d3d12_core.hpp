@@ -57,6 +57,8 @@ program_sha256(std::span<const std::uint32_t> tokens);
 struct DeviceOptions {
     bool warp = false;        // software adapter
     bool debug_layer = false; // only when the Graphics Tools are installed
+    // The runtime keeps the last operations of the card, for removal_report.
+    bool post_mortem = false;
 };
 
 class CoreDevice {
@@ -68,6 +70,10 @@ class CoreDevice {
     CoreDevice& operator=(const CoreDevice&) = delete;
 
     [[nodiscard]] ID3D12Device* device() const { return device_.Get(); }
+    // After a removal, with post_mortem: what the card had not finished and
+    // the address of a page fault, one short line each. Never a name of the
+    // computer. Empty when the runtime kept nothing.
+    [[nodiscard]] std::vector<std::string> removal_report() const;
     [[nodiscard]] ID3D12CommandQueue* queue() const { return queue_.Get(); }
     [[nodiscard]] IDXGIFactory4* factory() const { return factory_.Get(); }
     [[nodiscard]] std::optional<std::uint64_t> local_headroom() const;

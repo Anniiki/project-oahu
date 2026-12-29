@@ -1151,6 +1151,55 @@ void cube_and_volume(Context& c, res::ResourceManager& m) {
     }
 }
 
+// A 2x2 tail still occupies one full DXT1 block. An earlier command
+// must leave the later writing lock and the producer's newer bytes alone.
+void texture_snapshot(res::ResourceManager& m) {
+    res::TextureDesc desc;
+    desc.width = 8;
+    desc.height = 8;
+    desc.levels = 3;
+    desc.format = fmt::kDxt1;
+    desc.pool = res::Pool::managed;
+    auto t = need(m.create_texture(desc), "front DXT1");
+    if (!t->has_shadow()) {
+        check(!t->front_lock(2, 8).bits, "no shadow, ordinary lock");
+        return;
+    }
+    const auto locks = m.stats().locks;
+    check(!t->front_lock(3, 8).bits && !t->front_lock(2, 7).bits &&
+              !t->locked(2, 0),
+          "invalid mip or too little room");
+    const auto first = t->front_lock(2, 8);
+    check(first.bits && first.row_pitch == 8 && first.slice_pitch == 8 &&
+              !t->front_lock(2, 8).bits,
+          "one block and no double lock");
+    if (!first.bits || first.slice_pitch != 8)
+        return;
+    std::memset(first.bits, 0x11, 8);
+    const auto bytes = t->front_unlock(2);
+    const std::vector<std::byte> copy(bytes.begin(), bytes.end());
+    const auto next = t->front_lock(2, 8);
+    check(next.bits && m.stats().locks == locks, "no producer statistics");
+    if (!next.bits)
+        return;
+    std::memset(next.bits, 0x22, 8);
+    need(t->front_store(2, copy), "earlier snapshot");
+    check(t->locked(2, 0) && m.stats().locks == locks + 1 &&
+              std::all_of(next.bits, next.bits + 8,
+                          [](std::byte b) { return b == std::byte{0x22}; }),
+          "consumer leaves the new lock intact");
+    const auto current = t->front_unlock(2);
+    check(current.size() == 8, "one block on second unlock");
+    if (current.size() != 8)
+        return;
+    const auto short_copy = t->front_store(2, current.first(7));
+    check(!short_copy && std::string_view(short_copy.error().refusal) ==
+                             res::refusal::kLockBounds,
+          "truncated snapshot refused by name");
+    const std::vector<std::byte> newer(current.begin(), current.end());
+    need(t->front_store(2, newer), "newer snapshot");
+}
+
 // Section: MANAGED texture with its CPU copy (default policy).
 void shadow_texture(Context& c, res::ResourceManager& m) {
     res::TextureDesc desc;
@@ -1921,7 +1970,217 @@ void kept_buffers(Context& c) {
     need(c.core.wait(fence), "kept buffers wait");
 }
 
+// Section: the bytes last written to static buffers answer the next lock
+// without waiting for the GPU, within the bytes of the policy, exact on both
+// sides.
+void recent_buffers(Context& c) {
+    constexpr std::uint32_t kBytes = 40000;
+    res::ResourcePolicy policy;
+    policy.kept_buffer_bytes = 1U << 20;
+    policy.recent_buffer_bytes = 100000;
+    auto m = need(res::ResourceManager::create(c.core, c.port, policy),
+                  "manager with recent buffers");
+    res::BufferDesc desc;
+    desc.bytes = kBytes;
+    desc.usage = res::d3dusage::kWriteOnly;
+    auto part = need(m->create_buffer(desc), "partly written buffer");
+    const auto piece = pattern(1000, 5);
+    std::vector<std::byte> expected(kBytes);
+    std::memcpy(expected.data() + 3000, piece.data(), piece.size());
+    std::memcpy(need(part->lock(3000, 1000, 0), "first part"), piece.data(),
+                piece.size());
+    need(part->unlock(), "first part unlock");
+    const auto shown = [&](res::Buffer& b, const std::vector<std::byte>& want) {
+        auto* all = need(b.lock(0, 0, res::d3dlock::kReadOnly), "whole read");
+        const bool same = std::memcmp(all, want.data(), want.size()) == 0;
+        need(b.unlock(), "whole read unlock");
+        return same;
+    };
+    check(shown(*part, expected) && m->stats().readbacks == 0 &&
+              m->stats().recent_reads == 1,
+          "the rest of a partly written buffer is zero, without a read back");
+    check(gpu_buffer_bytes(c, *m, *part) == expected,
+          "and the GPU holds the same");
+    auto full = need(m->create_buffer(desc), "whole buffer");
+    auto data = pattern(kBytes, 6);
+    std::memcpy(need(full->lock(0, 0, 0), "whole fill"), data.data(), kBytes);
+    need(full->unlock(), "whole fill unlock");
+    for (std::uint32_t turn = 0; turn < 4; ++turn) {
+        const auto patch = pattern(500, 20 + turn);
+        const std::uint32_t at = 700 * turn + 64;
+        auto* bits = need(full->lock(at, 500, 0), "patch");
+        check(std::memcmp(bits, data.data() + at, 500) == 0,
+              "a writing lock shows the current bytes");
+        std::memcpy(bits, patch.data(), 500);
+        std::memcpy(data.data() + at, patch.data(), 500);
+        need(full->unlock(), "patch unlock");
+    }
+    check(full->has_shadow() && shown(*full, data) && m->stats().readbacks == 0,
+          "the kept copy starts from the recent bytes, without a read back");
+    check(gpu_buffer_bytes(c, *m, *full) == data, "the GPU holds every patch");
+    // Two others push the oldest out; it is read back again, still exact.
+    std::vector<std::unique_ptr<res::Buffer>> others;
+    for (std::uint32_t i = 0; i < 2; ++i) {
+        others.push_back(need(m->create_buffer(desc), "other buffer"));
+        std::memcpy(need(others.back()->lock(0, 0, 0), "other fill"),
+                    data.data(), kBytes);
+        need(others.back()->unlock(), "other unlock");
+    }
+    const auto before = m->stats().readbacks;
+    check(m->stats().recent_evictions == 1 && shown(*part, expected) &&
+              m->stats().readbacks == before + 1,
+          "past the bytes of the policy, the oldest is read back");
+    others.clear();
+    part.reset();
+    full.reset();
+    check(m->stats().recent_bytes == 0 &&
+              m->ledger().current(res::Mapping::shadow) == 0,
+          "the recent bytes go with their buffers");
+    const auto fence = need(m->submit(), "recent buffers submit");
+    need(c.core.wait(fence), "recent buffers wait");
+}
+
 // Section: tiny upload ring, chunked copies and forced submissions.
+void front_buffers(Context& c) {
+    res::ResourcePolicy policy;
+    policy.shared_buffer_bytes = 2U << 20;
+    policy.recent_buffer_bytes = 2U << 20;
+    auto m = need(res::ResourceManager::create(c.core, c.port, policy),
+                  "front reservations");
+    res::BufferDesc desc;
+    desc.bytes = 2U << 20;
+    std::vector<std::unique_ptr<res::Buffer>> held;
+    for (unsigned i = 0; i < 8; ++i) {
+        auto slot = m->front_static(desc);
+        if (!slot)
+            throw std::runtime_error("front slot");
+        held.push_back(std::move(slot));
+    }
+    check(!m->front_static(desc) && m->stats().shared_pages == 1 &&
+              !m->live_default_resources() && !m->stats().buffers_created,
+          "no growth or publication on the producer");
+    const auto address = held.front()->gpu_address();
+    held.clear();
+    auto b = m->front_static(desc);
+    if (!b)
+        throw std::runtime_error("reservation after cancellation");
+    check(b->gpu_address() == address, "unpublished reservation returned");
+    const auto source = pattern(desc.bytes, 73);
+    auto* p = b->front_initial(0, 0, 0, desc.bytes);
+    if (!p)
+        throw std::runtime_error("first fill");
+    std::memcpy(p, source.data(), source.size());
+    const std::vector<std::byte> snapshot(p, p + desc.bytes);
+    (void)b->front_unlock();
+    m->adopt_static(*b);
+    need(b->front_store(0, desc.bytes, snapshot.data()), "first upload");
+    check(m->initial_bytes() == 0 && !b->front_initial(0, 0, 0, desc.bytes) &&
+              gpu_buffer_bytes(c, *m, *b) == source && !m->reset(),
+          "one initial fill, exact bytes and live DEFAULT prevents Reset");
+    b.reset();
+    need(m->reset(), "Reset after queued release");
+    check(!m->stats().shared_bytes && !m->stats().recent_bytes,
+          "front range and recent copy retired");
+    desc.pool = res::Pool::managed;
+    desc.format = fmt::kIndex16;
+    auto index = m->front_static(desc);
+    if (!index)
+        throw std::runtime_error("managed index");
+    m->adopt_static(*index);
+    need(index->front_store(0, desc.bytes, snapshot.data()), "managed upload");
+    need(m->reset(), "Reset keeps MANAGED");
+    check(std::memcmp(index->contents(), source.data(), source.size()) == 0 &&
+              gpu_buffer_bytes(c, *m, *index) == source,
+          "managed index shadow and GPU survive Reset");
+    desc.usage = res::d3dusage::kDynamic;
+    check(!m->front_static(desc), "dynamic allocation stays synchronous");
+}
+
+void shared_buffers(Context& c, std::uint64_t recent) {
+    res::ResourcePolicy policy;
+    policy.shared_buffer_bytes = 2U << 20;
+    policy.recent_buffer_bytes = recent;
+    auto m = need(res::ResourceManager::create(c.core, c.port, policy),
+                  "manager with shared pages");
+    check(m->stats().shared_pages == 1, "the first page is made beforehand");
+    res::BufferDesc desc;
+    desc.bytes = 100000;
+    desc.usage = res::d3dusage::kWriteOnly;
+    const auto fill = [](res::Buffer& b, std::uint32_t at,
+                         const std::vector<std::byte>& bytes) {
+        const auto size = static_cast<std::uint32_t>(bytes.size());
+        std::memcpy(need(b.lock(at, size, 0), "shared lock"), bytes.data(),
+                    size);
+        need(b.unlock(), "shared unlock");
+    };
+    const auto settle = [&] {
+        need(c.core.wait(need(m->submit(), "shared submit")), "shared wait");
+        m->retire();
+    };
+    auto first = need(m->create_buffer(desc), "first shared buffer");
+    fill(*first, 0, pattern(desc.bytes, 7));
+    check(gpu_buffer_bytes(c, *m, *first) == pattern(desc.bytes, 7),
+          "a buffer in a page holds what was written");
+    const auto address = first->gpu_address();
+    settle();
+    const auto barriers = m->stats().barriers;
+    m->require(*first, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+    check(m->stats().barriers == barriers + 1,
+          "a page enters the state of every read by a barrier");
+    m->require(*first, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+    check(m->stats().barriers == barriers + 1, "then none between two reads");
+    // Released with a use not yet submitted: its range waits for the fence.
+    fill(*first, 0, pattern(desc.bytes, 8));
+    first.reset();
+    auto second = need(m->create_buffer(desc), "second shared buffer");
+    check(second->gpu_address() != address,
+          "a range the GPU may still use is not given again");
+    settle();
+    // Written in part, in a range that holds the bytes of another buffer.
+    for (const auto pool : {res::Pool::default_pool, res::Pool::managed}) {
+        desc.pool = pool;
+        auto again = need(m->create_buffer(desc), "shared buffer again");
+        check(again->gpu_address() == address, "the range serves again");
+        const auto piece = pattern(500, 9);
+        std::vector<std::byte> expected(desc.bytes);
+        std::memcpy(expected.data() + 70000, piece.data(), piece.size());
+        fill(*again, 70000, piece);
+        check(gpu_buffer_bytes(c, *m, *again) == expected,
+              "nothing of the buffer before shows in the new one");
+        const auto next = pattern(300, 10);
+        std::memcpy(expected.data() + 100, next.data(), next.size());
+        fill(*again, 100, next);
+        check(gpu_buffer_bytes(c, *m, *again) == expected,
+              "and a second part leaves the first");
+        again.reset();
+        settle();
+    }
+    desc.pool = res::Pool::default_pool;
+    desc.bytes = 2U << 20;
+    std::vector<std::unique_ptr<res::Buffer>> many;
+    for (std::uint32_t i = 0; i < 10; ++i) {
+        many.push_back(need(m->create_buffer(desc), "large shared buffer"));
+        fill(*many.back(), 0, pattern(desc.bytes, 30 + i));
+    }
+    bool same = true;
+    for (std::uint32_t i = 0; i < 10; ++i) {
+        same = same &&
+               gpu_buffer_bytes(c, *m, *many[i]) == pattern(desc.bytes, 30 + i);
+    }
+    const auto shared = m->stats().shared_buffers;
+    check(same && m->stats().shared_pages == 2 && shared == 14,
+          "a second page when the first is full, every byte exact");
+    desc.bytes += 1;
+    auto larger = need(m->create_buffer(desc), "committed buffer");
+    check(m->stats().shared_buffers == shared, "larger ones keep their own");
+    larger.reset();
+    many.clear();
+    second.reset();
+    need(m->reset(), "reset with shared buffers");
+    check(m->stats().shared_pages == 1 && m->stats().shared_bytes == 0,
+          "Reset keeps one page, empty");
+}
+
 void transit_pressure(Context& c) {
     res::ResourcePolicy policy;
     policy.transit_bytes = 256U << 10;
@@ -2232,6 +2491,7 @@ int main(int argc, char** argv) {
             eager_targets(c, *m);
             targets_and_refusals(c, *m);
             dynamic_texture(*m);
+            texture_snapshot(*m);
             release_in_flight(c, *m);
             reset(c, *m);
             ledger(*m);
@@ -2246,10 +2506,15 @@ int main(int argc, char** argv) {
             unaligned_blocks(c, *m);
             cube_and_volume(c, *m);
             shadow_texture(c, *m);
+            texture_snapshot(*m);
             need(device.wait(need(m->submit(), "shadow submit")), "wait");
         }
         deferred_targets(c, *port);
         kept_buffers(c);
+        recent_buffers(c);
+        front_buffers(c);
+        shared_buffers(c, 0);
+        shared_buffers(c, 32U << 20);
         transit_pressure(c);
         no_list_after_submit(c);
         process_bounds(c);
