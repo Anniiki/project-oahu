@@ -244,7 +244,7 @@ void DiscPage::previewed(const disc::CopyPreview& preview) {
         if (preview.program_bytes == 12'263'424) {
             copy_note += " ";
             copy_note += translated(
-                locale, "Modified game, likely Platinum or a repack. Use an "
+                locale, "Modified game, likely a mod pack or a repack. Use an "
                         "original copy "
                         "or try the official patch if the other files match.");
         }

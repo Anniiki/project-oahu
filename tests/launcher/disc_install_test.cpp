@@ -304,13 +304,17 @@ int main() {
               "A6 no check before copying");
         picked.previewed({3, 5, 0, true, true});
         const auto hint = picked.hint();
-        check(!hint.contains("Platinum") && hint.contains("1.66") &&
+        const auto modified = tdur::launcher::translated(
+            locale, "Modified game, likely a mod pack or a repack. Use an "
+                    "original copy "
+                    "or try the official patch if the other files match.");
+        check(!hint.contains(modified) && hint.contains("1.66") &&
                   picked.cursor == 1,
               "A6 unknown version requests patch");
         check(hint.contains("3") && hint.contains("5") && !picked.direct_copy,
               "A6 count and remedy");
         picked.previewed({3, 5, 0, true, true, 12'263'424});
-        check(picked.hint().contains("Platinum") && picked.cursor == 1,
+        check(picked.hint().contains(modified) && picked.cursor == 1,
               "A6 known size");
         picked.view = DiscPage::View::patch;
         picked.items = {{}, {L"other.exe", true, "other"}};

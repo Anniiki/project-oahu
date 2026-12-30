@@ -27,6 +27,47 @@ then restored for the real kernel open. Windows decides whether the requested
 target is a directory. Missing-parent errors, reparse refusals and original
 installation/save protections remain enforced.
 
+## Folders that are links, and writes Windows redirects
+
+The game has no manifest. Windows therefore redirects what it writes in a
+protected folder (Program Files, ProgramData) to the player's VirtualStore, by a
+reparse. The hook opened every checked path with `OBJ_DONT_REPARSE`: the same
+request succeeded without the hook and failed with it, status `0xC000050B`
+(measured 2026-12-30 on Windows 11, x86 process without a manifest, no game
+involved). When Windows answers with that status, the checked path is now opened
+again without the flag.
+
+The log of a tester who had the license message with 0.1.6 shows the same status
+on all of their 982 writes, in the game copy, the temporary folder and our own
+profile. Why every name meets a reparse there is not known. The variant
+`reparse-everywhere` reproduces that answer, and the whole witness passes with it.
+
+Before the second open, the rules are applied to the device path of the folder:
+a drive letter that stands for a folder of the source (SUBST) shows no link
+attribute, and its write stays refused (`source-behind-a-drive`). So does a write
+through a network share, which can lead back to this computer (`network-share`).
+When the real place cannot be read, the names decide between two volumes; any
+other letter is refused (`real-place-unknown`). The open of an input device has
+the same second attempt.
+
+A folder on the path that is a link (`All Users`, `Documents and Settings`, a
+folder the player moved) was refused. It is now followed, and the
+rules for the source saves and the original installation apply to the place it
+leads to. An open of the link itself stays refused.
+
+`game-data-write-failed` gives, for each write that did not go through, who
+refused it, the kind of place, the status and the state of the file, without a
+path. `process-write-rights` says whether the process is elevated and whether
+Windows redirects its writes. The witness is linked without the manifest section
+that turns the redirection off, so it runs as the game does.
+
+`file-link-cause` is written once, at the first such answer. It opens the folder
+with the flag by its letter, by the name of its volume, then the drive alone, and
+gives the three statuses and the kind of letter. A failure by letter only points
+at the letter; a failure by volume points at something below, such as a filter.
+
+The message itself has not been reproduced here: the tester's next start decides.
+
 ## Documents decisions
 
 The three Documents hooks log bounded reasons for accepted or refused requests,

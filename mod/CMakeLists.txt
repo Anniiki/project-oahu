@@ -97,14 +97,21 @@ include(cmake/gamepad.cmake)
 tdur_proxy(tdur_observation_proxy normal)
 tdur_proxy(tdur_observation_mutant_source mutant-source)
 target_compile_definitions(tdur_observation_mutant_source PRIVATE TDUR_MUTANT_ALLOW_SOURCE_WRITE)
+# A computer where every absolute name meets a reparse, seen in a tester's log:
+# all the rules and all the writes of the witness must hold there too.
+tdur_proxy(tdur_observation_reparse reparse-everywhere)
+target_compile_definitions(tdur_observation_reparse PRIVATE TDUR_TEST_REPARSE_EVERYWHERE)
 
 add_executable(tdur_mod_witness tests/observation_witness.cpp)
 target_compile_features(tdur_mod_witness PRIVATE cxx_std_23)
 target_compile_definitions(tdur_mod_witness PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
 target_compile_options(tdur_mod_witness PRIVATE /W4 /WX /EHsc /std:c++latest)
 target_link_libraries(tdur_mod_witness PRIVATE dinput8 dxguid shell32 ole32 uuid)
+# As the game: no manifest section, so Windows redirects its protected writes.
+target_link_options(tdur_mod_witness PRIVATE /MANIFESTUAC:NO)
 set_target_properties(tdur_mod_witness PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/normal")
-add_dependencies(tdur_mod_witness tdur_observation_proxy tdur_observation_mutant_source)
+add_dependencies(tdur_mod_witness tdur_observation_proxy tdur_observation_mutant_source
+    tdur_observation_reparse)
 
 add_custom_command(TARGET tdur_mod_witness POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:tdur_mod_witness>"
@@ -114,6 +121,11 @@ add_custom_command(TARGET tdur_mod_witness POST_BUILD
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/write_manifest.cmake"
     COMMAND "${CMAKE_COMMAND}" -DWITNESS="$<TARGET_FILE_DIR:tdur_observation_mutant_source>/tdur_mod_witness.exe"
         -DPROXY="$<TARGET_FILE:tdur_observation_mutant_source>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/write_manifest.cmake"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:tdur_mod_witness>"
+        "$<TARGET_FILE_DIR:tdur_observation_reparse>/tdur_mod_witness.exe"
+    COMMAND "${CMAKE_COMMAND}" -DWITNESS="$<TARGET_FILE_DIR:tdur_observation_reparse>/tdur_mod_witness.exe"
+        -DPROXY="$<TARGET_FILE:tdur_observation_reparse>"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/write_manifest.cmake"
     VERBATIM)
 
@@ -186,6 +198,11 @@ add_test(NAME observation_native_input_paths COMMAND tdur_native_input_path_test
 add_test(NAME observation_proxy_and_documents
     COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_fixture.py"
         --witness "$<TARGET_FILE:tdur_mod_witness>" --work-root "${CMAKE_BINARY_DIR}/fixture-normal")
+add_test(NAME observation_reparse_everywhere
+    COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_fixture.py"
+        --witness "$<TARGET_FILE_DIR:tdur_observation_reparse>/tdur_mod_witness.exe"
+        --work-root "${CMAKE_BINARY_DIR}/fixture-reparse")
+set_tests_properties(observation_reparse_everywhere PROPERTIES TIMEOUT 45)
 add_test(NAME observation_cursor_installation
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_fixture.py"
         --witness "$<TARGET_FILE:tdur_mod_witness>"

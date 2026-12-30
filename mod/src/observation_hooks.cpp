@@ -1,4 +1,5 @@
 #include "tdur/mod/observation_hooks.hpp"
+#include "tdur/mod/data_write_area.hpp"
 #include "tdur/mod/native_input_path.hpp"
 #include "tdur/mod/native_service_path.hpp"
 #include "tdur/mod/save_path.hpp"
@@ -72,9 +73,11 @@ struct FrequentEvent {
     std::atomic<uint64_t> lastTick{};
     std::atomic_flag summaryLock{};
 };
-constinit std::array<FrequentEvent, 14> frequentEvents{
+constinit std::array<FrequentEvent, 16> frequentEvents{
     {{"native-input-open-forwarded"},
      {"file-write-observed"},
+     {"file-write-reopened"},
+     {"game-data-write-failed", 64},
      {"folder-a-redirected", DecisionLines},
      {"folder-a-refused", DecisionLines},
      {"folder-w-redirected", DecisionLines},
@@ -110,9 +113,244 @@ void StripWin32Prefix(wchar_t* path) noexcept {
     }
 }
 
+// Replaces the first link of `path` (a component that ends at `end`) by the
+// folder it leads to, as Windows itself follows it. False when the link leads
+// nowhere, out of the drive letters, or too far for the buffer.
+bool FollowLink(std::array<wchar_t, Capacity>& path, size_t end) noexcept {
+    const wchar_t saved = path[end];
+    path[end] = L'\0';
+    const HANDLE folder = CreateFileW(
+        path.data(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    path[end] = saved;
+    if (folder == INVALID_HANDLE_VALUE)
+        return false;
+    std::array<wchar_t, Capacity> target{};
+    const DWORD size =
+        GetFinalPathNameByHandleW(folder, target.data(), DWORD(target.size()),
+                                  FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(folder);
+    if (size == 0 || size >= target.size())
+        return false;
+    StripWin32Prefix(target.data());
+    if (std::wcslen(target.data()) < 3 || target[1] != L':' ||
+        target[2] != L'\\' ||
+        std::wcslen(target.data()) + std::wcslen(path.data() + end) >=
+            target.size())
+        return false;
+    // "D:\" already ends with the separator the rest begins with.
+    auto used = std::wcslen(target.data());
+    if (target[used - 1] == L'\\' && path[end] == L'\\')
+        target[--used] = L'\0';
+    std::wcscat(target.data(), path.data() + end);
+    path = target;
+    return true;
+}
+
+constexpr auto ReparseMet = static_cast<NTSTATUS>(0xC000050BUL);
+constexpr ULONG DontReparse = 0x1000u; // OBJ_DONT_REPARSE
+
+NTSTATUS OpenNative(PHANDLE handle, ACCESS_MASK access,
+                    POBJECT_ATTRIBUTES attributes, PIO_STATUS_BLOCK status,
+                    PLARGE_INTEGER allocation, ULONG fileAttributes,
+                    ULONG sharing, ULONG disposition, ULONG options, PVOID ea,
+                    ULONG eaBytes) noexcept {
+#ifdef TDUR_TEST_REPARSE_EVERYWHERE
+    // A tester's computer: every absolute name meets a reparse.
+    if ((attributes->Attributes & DontReparse) != 0 &&
+        attributes->RootDirectory == nullptr)
+        return ReparseMet;
+#endif
+    return realNativeCreateFile(handle, access, attributes, status, allocation,
+                                fileAttributes, sharing, disposition, options,
+                                ea, eaBytes);
+}
+
+// The name of the device and folder an existing path really leads to: no
+// drive letter, so a letter that stands for a folder cannot hide it.
+bool DevicePath(const wchar_t* path,
+                std::array<wchar_t, Capacity>& real) noexcept {
+    const HANDLE file = CreateFileW(
+        path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return false;
+    DWORD size =
+        GetFinalPathNameByHandleW(file, real.data(), DWORD(real.size()),
+                                  FILE_NAME_NORMALIZED | VOLUME_NAME_NT);
+    // A folder above that cannot be listed refuses the normalized name only.
+    if (size == 0)
+        size = GetFinalPathNameByHandleW(file, real.data(), DWORD(real.size()),
+                                         FILE_NAME_OPENED | VOLUME_NAME_NT);
+    CloseHandle(file);
+    if (size == 0 || size >= real.size())
+        return false;
+    if (real[size - 1] == L'\\')
+        real[size - 1] = L'\0';
+    return true;
+}
+
+// Same, for a path whose last names may not exist yet.
+bool FutureDevicePath(const wchar_t* path,
+                      std::array<wchar_t, Capacity>& real) noexcept {
+    std::array<wchar_t, Capacity> known{};
+    if (std::wcslen(path) >= known.size())
+        return false;
+    std::wcscpy(known.data(), path);
+    for (;;) {
+        if (DevicePath(known.data(), real)) {
+            const wchar_t* rest = path + std::wcslen(known.data());
+            while (*rest == L'\\')
+                ++rest;
+            const auto used = std::wcslen(real.data());
+            if (*rest == L'\0')
+                return true;
+            if (used + 1 + std::wcslen(rest) >= real.size())
+                return false;
+            real[used] = L'\\';
+            std::wcscpy(real.data() + used + 1, rest);
+            return true;
+        }
+        auto* cut = std::wcsrchr(known.data(), L'\\');
+        if (!cut || cut == known.data())
+            return false;
+        if (cut[1] == L'\0')
+            return false; // The root of the drive itself does not open.
+        cut[cut > known.data() && cut[-1] == L':' ? 1 : 0] = L'\0';
+    }
+}
+
+constexpr wchar_t NetworkDevice[] = L"\\Device\\Mup";
+
+// Whether a path starts with the letter of a volume, not of a folder (SUBST)
+// nor of a share.
+bool VolumeLetter(const wchar_t* path) noexcept {
+    std::array<wchar_t, Capacity> device{};
+    const wchar_t letter[] = {path[0], path[0] ? path[1] : L'\0', L'\0'};
+    return letter[1] == L':' &&
+           QueryDosDeviceW(letter, device.data(), DWORD(device.size())) != 0 &&
+           Prefix(device.data(), L"\\Device") &&
+           !Prefix(device.data(), NetworkDevice) &&
+           !Prefix(device.data(), L"\\Device\\LanmanRedirector");
+}
+
+// Before a write is opened again without OBJ_DONT_REPARSE: the rules once
+// more, on the place it really leads to. A drive letter can stand for a
+// folder of the source, and no attribute of a folder shows it. Returns why the
+// write stays refused, or nullptr.
+const char* ProtectedPlace(const wchar_t* path, bool destructive) noexcept {
+    constexpr auto Behind = "source-behind-a-drive";
+    constexpr auto Unknown = "real-place-unknown";
+    std::array<wchar_t, Capacity> folder{}, real{}, own{}, root{};
+    if (std::wcslen(path) >= folder.size())
+        return Unknown;
+    std::wcscpy(folder.data(), path);
+    // The folder, not the file: the file may itself be the redirected copy.
+    auto* leaf = std::wcsrchr(folder.data(), L'\\');
+    if (!leaf)
+        return Unknown;
+    const bool drive = leaf > folder.data() && leaf[-1] == L':';
+    leaf[drive ? 1 : 0] = L'\0';
+    const wchar_t* name = path + (leaf - folder.data()) + 1;
+    const bool known = FutureDevicePath(folder.data(), real);
+    // A share can lead back to this computer: its name does not show it.
+    if (known && Prefix(real.data(), NetworkDevice))
+        return "network-share";
+    if (known && *name != L'\0') {
+        const auto used = std::wcslen(real.data());
+        if (used + 1 + std::wcslen(name) >= real.size())
+            return Unknown;
+        real[used] = L'\\';
+        std::wcscpy(real.data() + used + 1, name);
+    }
+    for (const auto* place : {&sourceRoot, &sourceInstallation}) {
+        // A source that is a whole drive is not protected by the names either.
+        if (std::wcslen(place->data()) <= 3)
+            continue;
+        if (!known || !FutureDevicePath(place->data(), root)) {
+            // The names were already compared: between volumes, they decide.
+            if (VolumeLetter(path) && VolumeLetter(place->data()))
+                continue;
+            return Unknown;
+        }
+        if (destructive && Prefix(root.data(), real.data()))
+            return Behind;
+        if (Prefix(real.data(), root.data()) &&
+            !(place == &sourceRoot && DevicePath(privateRoot.data(), own) &&
+              Prefix(real.data(), own.data())))
+            return Behind;
+    }
+    return nullptr;
+}
+
+// Once per game, when Windows reports a link on a write: which step does it.
+// The folder is opened with the flag by its letter, by the name of its volume,
+// then the drive alone. No path, no name: only the kind of letter and statuses.
+void RecordLinkCause(const wchar_t* path) noexcept {
+    static std::atomic_flag done;
+    if (done.test_and_set())
+        return;
+    std::array<wchar_t, Capacity> name{}, real{}, device{};
+    const auto open = [](const wchar_t* native) {
+        UNICODE_STRING text{};
+        const auto bytes = std::wcslen(native) * sizeof(wchar_t);
+        if (bytes == 0 || bytes > 0xFFF0)
+            return static_cast<NTSTATUS>(0xC0000033UL);
+        text.Buffer = const_cast<wchar_t*>(native);
+        text.Length = text.MaximumLength = USHORT(bytes);
+        OBJECT_ATTRIBUTES attributes{};
+        InitializeObjectAttributes(&attributes, &text,
+                                   OBJ_CASE_INSENSITIVE | DontReparse, nullptr,
+                                   nullptr);
+        IO_STATUS_BLOCK status{};
+        HANDLE handle = nullptr;
+        const auto result = OpenNative(
+            &handle, SYNCHRONIZE | FILE_READ_ATTRIBUTES, &attributes, &status,
+            nullptr, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
+        if (result >= 0)
+            CloseHandle(handle);
+        return result;
+    };
+    if (std::wcslen(path) + 5 >= name.size() || path[0] == L'\0' ||
+        path[1] != L':')
+        return;
+    std::wcscpy(name.data(), L"\\??\\");
+    std::wcscat(name.data(), path);
+    if (auto* leaf = std::wcsrchr(name.data() + 6, L'\\'))
+        leaf[leaf == name.data() + 6 ? 1 : 0] = L'\0';
+    const auto byLetter = open(name.data());
+    const bool resolved = FutureDevicePath(name.data() + 4, real);
+    const auto byVolume = open(real.data());
+    name[7] = L'\0';
+    const auto drive = open(name.data());
+    const wchar_t letter[] = {path[0], L':', L'\0'};
+    const char* kind =
+        QueryDosDeviceW(letter, device.data(), DWORD(device.size())) == 0
+            ? "unknown"
+        : VolumeLetter(path)                 ? "volume"
+        : Prefix(device.data(), L"\\??")     ? "folder"
+        : Prefix(device.data(), L"\\Device") ? "share"
+                                             : "other";
+    char text[192]{};
+    std::snprintf(text, sizeof(text),
+                  "letter=%s by_letter=0x%08lX by_volume=0x%08lX "
+                  "drive=0x%08lX resolved=%d",
+                  kind, static_cast<unsigned long>(byLetter),
+                  static_cast<unsigned long>(byVolume),
+                  static_cast<unsigned long>(drive), resolved ? 1 : 0);
+    TdurObservationRecord("file-link-cause", ERROR_SUCCESS, nullptr, text);
+}
+
+// `follow_links` is for the write requests of the game: Windows gives old
+// names of its own folders as links ("All Users", "Documents and Settings"),
+// and a player may have moved a folder. The rules are then applied to the
+// place the link leads to. Everything else keeps refusing a link.
 bool CanonicalPath(const wchar_t* input, std::array<wchar_t, Capacity>& result,
                    bool* missing_parent = nullptr,
-                   bool* trailing_separator = nullptr) noexcept {
+                   bool* trailing_separator = nullptr,
+                   bool follow_links = false,
+                   bool follow_leaf = false) noexcept {
     if (missing_parent)
         *missing_parent = false;
     if (trailing_separator)
@@ -142,6 +380,7 @@ bool CanonicalPath(const wchar_t* input, std::array<wchar_t, Capacity>& result,
         if (trailing_separator)
             *trailing_separator = true;
     }
+    int links = 0;
     for (size_t index = 3; index <= used; ++index) {
         if (result[index] != L'\\' && result[index] != L'\0') {
             continue;
@@ -155,7 +394,17 @@ bool CanonicalPath(const wchar_t* input, std::array<wchar_t, Capacity>& result,
         result[index] = saved;
         if (attributes != INVALID_FILE_ATTRIBUTES &&
             (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-            return false;
+            // A cloud folder keeps the attribute but leads to itself.
+            if (!follow_links || (index == used && !follow_leaf) ||
+                ++links > 16 || (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+                return false;
+            const std::array<wchar_t, Capacity> before = result;
+            if (!FollowLink(result, index))
+                return false;
+            used = std::wcslen(result.data());
+            if (_wcsicmp(before.data(), result.data()) != 0)
+                index = 2; // from the start, on the place it leads to
+            continue;
         }
         if (attributes == INVALID_FILE_ATTRIBUTES && index != used) {
             if (missing_parent && (error == ERROR_FILE_NOT_FOUND ||
@@ -385,6 +634,63 @@ void RecordSaveWrite(const char* event, DWORD error, const wchar_t* path,
     TdurObservationRecord(event, error, path, reason);
 }
 
+std::wstring_view GameFolder() noexcept {
+    static std::array<wchar_t, Capacity> folder{};
+    static const size_t size = [] {
+        const DWORD used =
+            GetModuleFileNameW(nullptr, folder.data(), DWORD(folder.size()));
+        if (used == 0 || used >= folder.size())
+            return size_t{0};
+        const auto* end = std::wcsrchr(folder.data(), L'\\');
+        return end ? size_t(end - folder.data()) + 1 : size_t{0};
+    }();
+    return {folder.data(), size};
+}
+
+// One line per write of the game that did not go through, with what a tester's
+// report needs to tell why: who refused, the kind of place, the status, and
+// the state of the file. The report cuts the path, so none is given.
+void RecordFailedWrite(const char* by, NTSTATUS status, const wchar_t* path,
+                       const char* why, ACCESS_MASK access, ULONG disposition,
+                       ULONG options, bool canonical) noexcept {
+    // Ordinary answers: absent, no such folder, already there, a folder.
+    switch (static_cast<DWORD>(status)) {
+    case 0xC0000034UL:
+    case 0xC000003AUL:
+    case 0xC0000035UL:
+    case 0xC00000BAUL:
+        return;
+    default:
+        break;
+    }
+    try {
+        const char* area = tdur::mod::DataWriteArea(path, GameFolder());
+        if (!area)
+            return;
+        const DWORD file =
+            canonical ? GetFileAttributesW(path) : INVALID_FILE_ATTRIBUTES;
+        char text[320]{};
+        std::snprintf(
+            text, sizeof(text),
+            "by=%s area=%s why=%s access=0x%08lx disposition=%lu "
+            "options=0x%08lx exists=%d read_only=%d hidden=%d system=%d",
+            by, area, why ? why : "none", static_cast<unsigned long>(access),
+            static_cast<unsigned long>(disposition),
+            static_cast<unsigned long>(options),
+            file != INVALID_FILE_ATTRIBUTES,
+            file != INVALID_FILE_ATTRIBUTES &&
+                (file & FILE_ATTRIBUTE_READONLY) != 0,
+            file != INVALID_FILE_ATTRIBUTES &&
+                (file & FILE_ATTRIBUTE_HIDDEN) != 0,
+            file != INVALID_FILE_ATTRIBUTES &&
+                (file & FILE_ATTRIBUTE_SYSTEM) != 0);
+        TdurObservationRecord("game-data-write-failed", DWORD(status), nullptr,
+                              text);
+    } catch (...) {
+        // The generic event below still counts the refusal.
+    }
+}
+
 NTSTATUS NTAPI ObserveNativeCreateFile(
     PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes,
     PIO_STATUS_BLOCK status, PLARGE_INTEGER allocation, ULONG fileAttributes,
@@ -442,8 +748,15 @@ NTSTATUS NTAPI ObserveNativeCreateFile(
     bool allowed = resolved;
     if (allowed) {
         reason = "noncanonical-or-reparse-file-path";
+        // A request on the link itself (its deletion, its target) is refused.
+        // A creation is not one: Windows answers that the folder exists.
+        constexpr ULONG OpenLink = 0x00200000u; // FILE_OPEN_REPARSE_POINT
+        constexpr ULONG Create = 2u;            // FILE_CREATE
+        const bool leaf =
+            disposition == Create ||
+            ((options & (OpenLink | 0x1000u)) == 0 && (access & DELETE) == 0);
         allowed = CanonicalPath(windowsPath.data(), canonical, &missing_parent,
-                                &trailing_separator);
+                                &trailing_separator, true, leaf);
         if (missing_parent)
             reason = "parent-directory-missing";
     }
@@ -482,6 +795,12 @@ NTSTATUS NTAPI ObserveNativeCreateFile(
         // The save line names the most resolved form of the request: the
         // canonical path, else the absolute path NativePath built (a name
         // relative to a root handle included), else the name as requested.
+        RecordFailedWrite("oahu", denied,
+                          allowed    ? canonical.data()
+                          : resolved ? windowsPath.data()
+                                     : inputPath.data(),
+                          allowed ? event : reason, access, disposition,
+                          options, allowed);
         const wchar_t* savePath = allowed    ? canonical.data()
                                   : resolved ? windowsPath.data()
                                              : inputPath.data();
@@ -511,7 +830,9 @@ NTSTATUS NTAPI ObserveNativeCreateFile(
     std::wcscpy(absolute.data(), L"\\??\\");
     std::wcscat(absolute.data(), canonical.data());
     if (trailing_separator) {
-        std::wcscat(absolute.data(), L"\\");
+        // A link may lead to the root of a drive, which already has it.
+        if (absolute[std::wcslen(absolute.data()) - 1] != L'\\')
+            std::wcscat(absolute.data(), L"\\");
     } else {
         // Win32 drops the spaces and dots that end a name, the native open
         // keeps them: another file would be opened without them.
@@ -541,10 +862,48 @@ NTSTATUS NTAPI ObserveNativeCreateFile(
     OBJECT_ATTRIBUTES confined = *attributes;
     confined.RootDirectory = nullptr;
     confined.ObjectName = &name;
-    confined.Attributes |= 0x1000u; // OBJ_DONT_REPARSE, Windows 8+.
-    const auto result = realNativeCreateFile(
-        handle, access, &confined, status, allocation, fileAttributes, sharing,
-        disposition, options, ea, eaBytes);
+    confined.Attributes |= DontReparse;
+    auto result =
+        OpenNative(handle, access, &confined, status, allocation,
+                   fileAttributes, sharing, disposition, options, ea, eaBytes);
+    // Without us this write succeeds. The game has no manifest, so Windows
+    // redirects what it writes in a protected folder (Program Files,
+    // ProgramData) to the player's VirtualStore, by a reparse; and on a
+    // tester's computer every name met one. Nothing was opened: the rules are
+    // applied to the real place, then the same request goes without the flag.
+    if (result == ReparseMet && (attributes->Attributes & DontReparse) == 0) {
+        RecordLinkCause(canonical.data());
+        if (const char* why = ProtectedPlace(
+                canonical.data(),
+                (access & (DELETE | WRITE_DAC | WRITE_OWNER)) != 0)) {
+            constexpr auto Denied = static_cast<NTSTATUS>(0xC0000022UL);
+            if (handle)
+                *handle = nullptr;
+            if (status) {
+                status->Status = Denied;
+                status->Information = 0;
+            }
+            RecordFailedWrite("oahu", Denied, canonical.data(), why, access,
+                              disposition, options, true);
+            TdurObservationRecord("source-write-refused", ERROR_ACCESS_DENIED,
+                                  canonical.data(), why);
+            if (tdur::mod::HasSaveComponent(canonical.data()))
+                RecordSaveWrite("save-write-refused", ERROR_ACCESS_DENIED,
+                                canonical.data(), why, access, disposition,
+                                options);
+            return Denied;
+        }
+        confined.Attributes &= ~DontReparse;
+        result = OpenNative(handle, access, &confined, status, allocation,
+                            fileAttributes, sharing, disposition, options, ea,
+                            eaBytes);
+        TdurObservationRecord("file-write-reopened",
+                              result >= 0 ? ERROR_SUCCESS : DWORD(result),
+                              canonical.data());
+    }
+    if (result < 0)
+        RecordFailedWrite("windows", result, canonical.data(), nullptr, access,
+                          disposition, options, true);
     TdurObservationRecord(
         protectedSource ? "mutant-source-write" : "file-write-observed",
         result >= 0 ? ERROR_SUCCESS : DWORD(result), canonical.data());
@@ -908,6 +1267,7 @@ bool TdurInstallObservationHooks() noexcept {
     } else if (GetLastError() != ERROR_ENVVAR_NOT_FOUND) {
         return false;
     }
+    (void)GameFolder(); // Read once here, never first inside a hook.
     BOOL substituted = FALSE;
     const bool utf8ACP = GetACP() == CP_UTF8;
     if (WideCharToMultiByte(CP_ACP, utf8ACP ? 0 : WC_NO_BEST_FIT_CHARS,
@@ -1042,6 +1402,25 @@ bool TdurInstallObservationHooks() noexcept {
         DetourTransactionAbort();
     } else {
         result = DetourTransactionCommit();
+    }
+    {
+        // Without a manifest Windows redirects protected writes, unless the
+        // game is elevated: one line tells which of the two a report is about.
+        HANDLE token = nullptr;
+        DWORD elevated = 0, redirected = 0, used = 0;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+            GetTokenInformation(token, TokenElevation, &elevated,
+                                sizeof(elevated), &used);
+            GetTokenInformation(token, TokenVirtualizationEnabled, &redirected,
+                                sizeof(redirected), &used);
+            CloseHandle(token);
+        }
+        char text[64]{};
+        std::snprintf(text, sizeof(text), "elevated=%lu redirected=%lu",
+                      static_cast<unsigned long>(elevated),
+                      static_cast<unsigned long>(redirected));
+        TdurObservationRecord("process-write-rights", ERROR_SUCCESS, nullptr,
+                              text);
     }
     TdurObservationRecord(result == NO_ERROR ? "hooks-installed-pre-entry"
                                              : "hooks-install-failed",

@@ -162,8 +162,21 @@ def check_forms(text: str, private: Path, source: Path, witness_dir: Path) -> No
     for leaf in ("TDUR_WITNESS_DIR_WIN32", "TDUR_WITNESS_DIR_NT"):
         need((private / leaf).is_dir(), f"Trailing-separator directory missing: {leaf}")
     need(not (private / "TDUR_WITNESS_ABSENT").exists(), "A missing parent was created")
-    need(not (private / "TDUR_WITNESS_TARGET" / "TDUR_WITNESS_THROUGH").exists(),
-         "A reparse point was traversed")
+    need((private / "TDUR_WITNESS_TARGET" / "TDUR_WITNESS_THROUGH").is_dir(),
+         "A moved folder was not written where it leads")
+    need(not (source / "TDUR_WITNESS_BY_LINK").exists(), "A link opened the source root")
+    need("event=process-write-rights " in text, "Missing the rights of the process")
+    failed = [line for line in text.splitlines() if "event=game-data-write-failed " in line]
+    need(any("by=oahu " in line and "why=source-write-refused" in line for line in failed),
+         "Missing the reason of a refused write")
+    causes = [line for line in lines if " event=file-link-cause " in line]
+    need(len(causes) == 1 and "letter=" in causes[0] and causes[0].rstrip().endswith("path="),
+         "Missing or repeated cause of the links met")
+    need(any("why=source-behind-a-drive" in line for line in failed) and
+         not (source / "TDUR_WITNESS_BY_DRIVE").exists() and
+         (private / "TDUR_WITNESS_BY_DRIVE").is_file(), "A drive letter hid the source")
+    need(all(" path= " in line + " " or line.rstrip().endswith("path=") for line in failed),
+         "A refused write named a path")
     need(not (source / "TDUR_WITNESS_SOURCE_DIR").exists(), "The source root accepted a directory")
     need(not any(witness_dir.glob("TDUR_WITNESS_*")),
          "A witness case wrote outside its temporary folders")
@@ -318,6 +331,41 @@ def check_document_callers(text: str, witness: Path) -> None:
     need(len(sites) >= 3, "Documents callers collapsed to a single logger/helper location")
 
 
+class NtString(C.Structure):
+    _fields_ = [("length", W.USHORT), ("maximum", W.USHORT), ("buffer", C.c_wchar_p)]
+
+
+class NtAttributes(C.Structure):
+    _fields_ = [("length", W.ULONG), ("root", W.HANDLE), ("name", C.POINTER(NtString)),
+                ("attributes", W.ULONG), ("security", C.c_void_p), ("quality", C.c_void_p)]
+
+
+def give_drives(process, drives) -> list:
+    """Drive letters of one suspended process alone; nothing changes for the session."""
+    native = C.WinDLL("ntdll")
+    for name in ("NtCreateDirectoryObject", "NtCreateSymbolicLinkObject", "NtSetInformationProcess"):
+        getattr(native, name).restype = C.c_int32
+
+    def string(value):
+        return NtString(len(value) * 2, len(value) * 2 + 2, value)
+
+    letters = W.HANDLE()
+    plain = NtAttributes(C.sizeof(NtAttributes), None, None, 0x40, None, None)
+    need(native.NtCreateDirectoryObject(C.byref(letters), 0xF000F, C.byref(plain)) >= 0,
+         "Create the drives of the fixture")
+    handles = [letters]
+    for letter, folder in drives.items():
+        name, target, link = string(letter), string("\\??\\" + str(folder)), W.HANDLE()
+        named = NtAttributes(C.sizeof(NtAttributes), letters, C.pointer(name), 0x40, None, None)
+        need(native.NtCreateSymbolicLinkObject(C.byref(link), 0xF0001, C.byref(named),
+                                               C.byref(target)) >= 0, "Create a drive of the fixture")
+        handles.append(link)
+    value = C.c_void_p(letters.value)
+    need(native.NtSetInformationProcess(W.HANDLE(process), 23, C.byref(value), C.sizeof(value)) >= 0,
+         "Give its drives to the fixture")
+    return handles
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--witness", type=Path, required=True)
@@ -389,6 +437,7 @@ def main() -> int:
         if not K.AssignProcessToJobObject(job, process.process):
             K.TerminateProcess(process.process, 2)
             raise RuntimeError("Cannot confine fixture in its job")
+        locks += give_drives(process.process, {"X:": source, "W:": private})
         need(K.ResumeThread(process.thread) != 0xFFFFFFFF, "Resume fixture")
         if K.WaitForSingleObject(process.process, 25000) != 0:
             K.TerminateJobObject(job, 2)
@@ -447,7 +496,7 @@ def main() -> int:
             check_saves(text, private, source)
             check_document_callers(text, witness)
         report = {"project": "TDU-Recompilation", "game_executed": False,
-                  "architecture": "x86", "source_files_locked": len(locks),
+                  "architecture": "x86", "source_files_locked": len(canaries),
                   "source_hashes_unchanged": before == after,
                   "source_new_file_created": new_source_file,
                   "source_installation_unchanged": True,

@@ -647,6 +647,86 @@ bool MakeJunction(const wchar_t* link, const wchar_t* target) {
     return made;
 }
 
+// Windows redirects what an old program without a manifest writes in a
+// protected folder. The witness is linked without the manifest section that
+// turns this off, as the game is, then writes in Program Files: it must succeed
+// as it does without the hooks, and the real folder must receive nothing.
+void CheckVirtualizedWrite() {
+    HANDLE token = nullptr;
+    DWORD enabled = 0, elevated = 0, size = 0;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        Expect(false, "D4 process token", GetLastError());
+        return;
+    }
+    GetTokenInformation(token, TokenElevation, &elevated, sizeof(elevated),
+                        &size);
+    GetTokenInformation(token, TokenVirtualizationEnabled, &enabled,
+                        sizeof(enabled), &size);
+    CloseHandle(token);
+    // An elevated run, or a system without the redirection, proves nothing.
+    std::cout << "D4 virtualized=" << enabled << " elevated=" << elevated
+              << '\n';
+    if (elevated || !enabled)
+        return;
+    PWSTR programs = nullptr, local = nullptr;
+    const bool folders =
+        SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFilesX86, 0, nullptr,
+                                       &programs)) &&
+        SUCCEEDED(
+            SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local));
+    Expect(folders, "D4 folders", GetLastError());
+    if (folders) {
+        const auto leaf =
+            L"TDUR_WITNESS_" + std::to_wstring(GetCurrentProcessId());
+        const auto path = Join(programs, leaf.c_str());
+        const auto store =
+            std::wstring(local) + L"\\VirtualStore" + (path.data() + 2);
+        const HANDLE file =
+            CreateFileW(path.data(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                        CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const DWORD error =
+            file == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+        Expect(file != INVALID_HANDLE_VALUE && Exists(store.c_str()),
+               "D4 a redirected write succeeds as without us", error);
+        if (file != INVALID_HANDLE_VALUE) {
+            CloseHandle(file);
+            Expect(DeleteFileW(store.c_str()) != FALSE && !Exists(path.data()),
+                   "D4 nothing in the real folder", GetLastError());
+        }
+    }
+    CoTaskMemFree(programs);
+    CoTaskMemFree(local);
+}
+
+// The fixture gives this process alone two drive letters that stand for
+// folders, as SUBST does: X: for the source, W: for the private documents. A
+// source behind a letter stays protected.
+void CheckDriveStandingForSource() {
+    const auto source = Environment(L"TDUR_SOURCE_DOCUMENTS");
+    const auto folder = Environment(L"TDUR_PRIVATE_DOCUMENTS");
+    Expect(IsDirectory(L"X:\\") && IsDirectory(L"W:\\"),
+           "D5 drives of this process", GetLastError());
+    const auto write = [](const wchar_t* path, DWORD creation) {
+        const HANDLE file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ,
+                                        nullptr, creation, 0, nullptr);
+        const DWORD error =
+            file == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+        if (file != INVALID_HANDLE_VALUE)
+            CloseHandle(file);
+        return error;
+    };
+    const DWORD refused = write(L"X:\\TDUR_WITNESS_BY_DRIVE", CREATE_NEW);
+    Expect(refused == ERROR_ACCESS_DENIED &&
+               !Exists(Join(source.data(), L"TDUR_WITNESS_BY_DRIVE").data()),
+           "D5 a drive never opens the source", refused);
+    const DWORD made = write(L"W:\\TDUR_WITNESS_BY_DRIVE", CREATE_NEW);
+    Expect(made == ERROR_SUCCESS &&
+               Exists(Join(folder.data(), L"TDUR_WITNESS_BY_DRIVE").data()),
+           "D5 a drive that stands for another folder works", made);
+    const DWORD again = write(L"W:\\TDUR_WITNESS_BY_DRIVE", OPEN_EXISTING);
+    Expect(again == ERROR_SUCCESS, "D5 and the file opens again", again);
+}
+
 // D2: a trailing separator names the leaf itself; the system keeps the last
 // word on file versus directory semantics. Source and reparse rules hold.
 void CheckTrailingSeparators() {
@@ -730,10 +810,37 @@ void CheckTrailingSeparators() {
         const auto through = Join(link.data(), L"TDUR_WITNESS_THROUGH\\");
         const BOOL madeThrough = CreateDirectoryW(through.data(), nullptr);
         const DWORD throughError = madeThrough ? ERROR_SUCCESS : GetLastError();
-        Expect(!madeThrough && throughError == ERROR_ACCESS_DENIED &&
-                   !Exists(Join(target.data(), L"TDUR_WITNESS_THROUGH").data()),
-               "D2 reparse point stays refused", throughError);
+        Expect(madeThrough &&
+                   Exists(Join(target.data(), L"TDUR_WITNESS_THROUGH").data()),
+               "D2 a moved folder is written where it leads", throughError);
+        // As without us: the folder already exists, link or not.
+        const BOOL again = CreateDirectoryW(link.data(), nullptr);
+        const DWORD againError = again ? ERROR_SUCCESS : GetLastError();
+        Expect(!again && againError == ERROR_ALREADY_EXISTS,
+               "D2 an existing link is an existing folder", againError);
+        const HANDLE itself = CreateFileW(
+            link.data(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        const DWORD itselfError =
+            itself == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+        Expect(itself == INVALID_HANDLE_VALUE &&
+                   itselfError == ERROR_ACCESS_DENIED,
+               "D2 the link itself stays protected", itselfError);
+        if (itself != INVALID_HANDLE_VALUE)
+            CloseHandle(itself);
     }
+    const auto back = Join(folder.data(), L"TDUR_WITNESS_TO_SOURCE");
+    const bool toSource = MakeJunction(back.data(), source.data());
+    Expect(toSource, "D2 junction to the source", GetLastError());
+    if (toSource) {
+        const auto leaf = Join(back.data(), L"TDUR_WITNESS_BY_LINK");
+        const BOOL made = CreateDirectoryW(leaf.data(), nullptr);
+        const DWORD error = made ? ERROR_SUCCESS : GetLastError();
+        Expect(!made && error == ERROR_ACCESS_DENIED &&
+                   !Exists(Join(source.data(), L"TDUR_WITNESS_BY_LINK").data()),
+               "D2 a link never opens the source", error);
+    }
+    CheckVirtualizedWrite();
 }
 
 // --- Save-path write witness ----------------------------------
@@ -921,6 +1028,7 @@ int main() {
                child.hThread) {
         Fail();
     }
+    CheckDriveStandingForSource();
     std::cout << "{\"project\":\"TDU-Recompilation\",\"fixture\":\"pre-entry-"
                  "x86-observer\","
                  "\"game_executed\":false,\"private_writes\":"

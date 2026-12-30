@@ -240,6 +240,17 @@ void test_log() {
         const auto one = parse_game_log(std::format("tick=1 event={}\n", name));
         expect(one.lines.size() == 1 && one.lines[0].problem == problem, name);
     }
+    // A write that failed keeps who refused it and why, never where.
+    const auto write = parse_game_log(
+        "tick=1 event=game-data-write-failed error=3221225506 sample=1 "
+        "count_total=1 reason=by=windows area=program-data why=none "
+        "access=0x40100080 disposition=5 options=0x00000060 exists=1 "
+        "read_only=1 hidden=0 system=0 path=\n");
+    expect(write.lines.size() == 1 && write.lines[0].problem &&
+               holds(write.lines[0].text, "by=windows area=program-data") &&
+               holds(write.lines[0].text, "exists=1 read_only=1") &&
+               !holds(write.lines[0].text, "[file]"),
+           "log: a write that failed says why");
     std::string programs;
     for (const auto& line : parse_game_log(kPrograms).lines)
         programs += line.text + "\n";

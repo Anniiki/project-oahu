@@ -109,9 +109,9 @@ Garder votre progression ne la transfère pas vers le jeu d’origine. Une petit
 
 ## 6. Si le jeu ne démarre pas
 
-- Vérifiez que vous avez choisi le dossier du jeu PC d’origine, avec son programme 1.66 A intact. Son fichier `TestDriveUnlimited.exe` fait 16 797 696 octets. Les repacks et les packs de mods comme Platinum utilisent un autre fichier. **Jouabilité** > **Installer le jeu depuis ma copie** peut refaire les fichiers d’origine à partir de ce que vous possédez.
+- Vérifiez que vous avez choisi le dossier du jeu PC d’origine, avec son programme 1.66 A intact. Son fichier `TestDriveUnlimited.exe` fait 16 797 696 octets. Les repacks et les packs de mods utilisent un autre fichier. **Jouabilité** > **Installer le jeu depuis ma copie** peut refaire les fichiers d’origine à partir de ce que vous possédez.
 - Si le lanceur nomme des fichiers DLL manquants, ajoutez-les à votre dossier du jeu depuis votre installation d’origine. Le lancement suivant les copie.
-- Si le jeu affiche « Could not write license data! », vérifiez que vous avez la version 0.1.3 ou une plus récente. Si le message revient, signalez-le avec un rapport de test (section 7).
+- Si le jeu affiche « Could not write license data! », vérifiez que vous avez la version 0.1.7 ou une plus récente. Si le message revient, signalez-le avec un rapport de test (section 7).
 - Si une partie est déjà en cours, fermez le jeu avant de choisir de nouveau **Jouer**.
 - Si le lanceur ne trouve aucun emplacement, vérifiez que vous avez 13 Go libres sur un disque local (la copie du jeu en occupe environ 8). La préversion demande un chemin court sur un disque fixe, sans espace ni accent. Laissez votre dossier de jeu d’origine en place.
 - Si le jeu reste dans une fenêtre avec une barre de titre, ou si son image est coupée, vérifiez que vous avez la version 0.1.5 ou une plus récente. Si cela revient, envoyez un rapport de test (section 7) : il dit l’échelle de vos écrans et la fenêtre obtenue par le jeu.
